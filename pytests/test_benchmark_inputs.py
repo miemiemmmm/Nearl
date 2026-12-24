@@ -21,3 +21,17 @@ def test_observer_benchmark_weights(monkeypatch):
         runpy.run_path(str(script))["test_benchmark_marching_observer"](lambda fn: fn())
     finally:
         np.random.set_state(state)
+
+
+def test_synthetic_channels(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    script = Path(__file__).parents[1] / "benchmarks/multichannel.py"
+    bench = runpy.run_path(str(script))
+    monkeypatch.setattr(bench["Feature"], "_topology_cache", {})
+    args = Namespace(dusk=None, sites=2, dims=8, channels=8, pipeline=False)
+    row = bench["measure"](args, tmp_path / "unused.h5")
+    assert (row["frames"], row["atoms"], row["observers"]) == (33, 1728, 2)
+    assert row["query_s"] > 0
+    assert row["warm_cache_s"] > 0
+    assert row["cold_cache_s"] > 0
