@@ -712,12 +712,17 @@ class Featurizer:
                 daemon=True,
             )
 
-        for producer in producers:
-            producer.start()
-        if coordinator is not None:
-            coordinator.start()
-
+        # A thread limit can interrupt startup after other producers have
+        # acquired native workers. Cancel the buffer and join only threads that started.
+        started = []
         try:
+            for producer in producers:
+                producer.start()
+                started.append(producer)
+            if coordinator is not None:
+                coordinator.start()
+                started.append(coordinator)
+
             while True:
                 item = buffer.get()
                 if item is _SENTINEL:
@@ -744,10 +749,8 @@ class Featurizer:
             # hang the join below.
             buffer.cancel()
             with nvtx_range("producers.join", category="wait"):
-                for producer in producers:
-                    producer.join()
-                if coordinator is not None:
-                    coordinator.join()
+                for thread in started:
+                    thread.join()
             try:
                 with nvtx_range("writer.close", category="wait"):
                     writer.close()

@@ -482,3 +482,26 @@ def test_worker_exceptions_and_reuse(tmp_path):
         check=True,
     )
     subprocess.run([binary], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("suffix", ["1", "coordinator"])
+def test_partial_producer_startup_joins_started_threads(monkeypatch, suffix):
+    import threading
+
+    monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
+    monkeypatch.setenv("NEARL_QUERY_THREADS", "2")
+    started = []
+    start = threading.Thread.start
+
+    def limited_start(thread):
+        if thread.name == f"nearl-cpu-producer-{suffix}":
+            raise RuntimeError("thread limit reached")
+        start(thread)
+        if thread.name.startswith("nearl-"):
+            started.append(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", limited_start)
+    engine = _pipeline(_channels(), threads=2)
+    with pytest.raises(RuntimeError, match="thread limit reached"):
+        engine.run()
+    assert started and not any(thread.is_alive() for thread in started)
