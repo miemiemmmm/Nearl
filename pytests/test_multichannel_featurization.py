@@ -280,3 +280,65 @@ def test_patched_query_is_not_bypassed(monkeypatch):
     assert [list(row) for row in query_window(group, traj.top, traj.xyz, FOCI)] == [
         ["element", "carbon"]
     ] * len(FOCI)
+
+
+def test_query_override_before_shared_import():
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import os
+import numpy as np
+from nearl.features import DensityFlow
+assert "nearl._shared" not in sys.modules
+def fail(*args):
+    raise RuntimeError("patched early")
+DensityFlow.query = fail
+from nearl._shared import window_rows
+from types import SimpleNamespace
+os.environ["NEARL_SHARED_QUERY"]="1"
+t = SimpleNamespace(top=SimpleNamespace(n_atoms=1,atoms=[SimpleNamespace(atomic_number=6,resid=0)]))
+group = [DensityFlow(weight_type="mass",padding=1.,spacing=1.,dims=8) for _ in range(2)]
+for f in group:
+    f.cache(t)
+    f.spacing = 1.
+try:
+    list(next(window_rows(group,t.top,np.zeros((1,1,3)),np.zeros((1,3)))))
+except RuntimeError as err:
+    assert str(err) == "patched early"
+else:
+    raise AssertionError("query override bypassed")
+""",
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("on_class", [False, True])
+def test_mutating_run_cannot_corrupt_sibling(monkeypatch, threads, on_class):
+    monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
+    channels = {k: v for k, v in _channels().items() if k in ("element", "carbon")}
+    seen = []
+
+    def record(self, coords, weights):
+        if self.outkey == "element":
+            coords.fill(-777)
+        else:
+            seen.append(coords.copy())
+        return np.zeros((8, 8, 8), np.float32)
+
+    if on_class:
+        monkeypatch.setattr(DensityFlow, "run", record)
+    else:
+        for feature in channels.values():
+            monkeypatch.setattr(feature, "run", record.__get__(feature))
+    monkeypatch.setattr(DensityFlow, "dump", lambda *args: None)
+    _pipeline(channels, threads=threads).run()
+    assert len(seen) == 8
+    assert all(not np.any(coords == -777) for coords in seen)

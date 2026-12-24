@@ -991,6 +991,7 @@ class Featurizer:
                             worker.traj.top,
                             frames,
                             worker.FOCALPOINTS[bid],
+                            consumers=self.FEATURESPACE,
                         ):
                             # Keep samples atomic across producers.
                             bundle = list(zip(self.FEATURESPACE, row))

@@ -1844,6 +1844,14 @@ class MarchingObservers(DynamicFeature):
         return ret_arr.reshape(self.dims)
 
 
+# Capture the original implementations before callers can patch these classes.
+# _shared may be imported much later, after application setup.
+_BUILTIN_QUERIES = {
+    cls: cls.query for cls in (DynamicFeature, DensityFlow, MarchingObservers)
+}
+_BUILTIN_RUNS = {cls: cls.run for cls in _BUILTIN_QUERIES}
+
+
 ###############################################################################
 # Label-Tyep Features
 ###############################################################################

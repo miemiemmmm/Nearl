@@ -5,19 +5,17 @@ import os
 import numpy as np
 
 from . import commands
-from .features import DensityFlow, DynamicFeature, MarchingObservers
+from .features import _BUILTIN_QUERIES, _BUILTIN_RUNS
 from .profiling import nvtx_range
-
-_QUERIES = {cls: cls.query for cls in (DynamicFeature, DensityFlow, MarchingObservers)}
 
 
 def _groups(features, top):
-    if any(cls.query is not query for cls, query in _QUERIES.items()):
+    if any(cls.query is not query for cls, query in _BUILTIN_QUERIES.items()):
         return {}
     groups = {}
     for i, feat in enumerate(features):
         if (
-            type(feat) not in (DensityFlow, DynamicFeature, MarchingObservers)
+            type(feat) not in _BUILTIN_QUERIES
             or "query" in vars(feat)
             or feat.force_recache
             or feat.center is None
@@ -45,13 +43,23 @@ def _groups(features, top):
     return groups
 
 
-def query_window(features, top, frames, centers):
+def query_window(features, top, frames, centers, *, consumers=None):
     """Yield one row per focus in registration order. Preserve lazy fallback."""
     groups = _groups(features, top) if len(features) > 1 else {}
     if not any(len(group) > 1 for group in groups.values()):
         for focus in centers:
             yield _reference(features, top, frames, focus)
         return
+    # Producer clones drop instance overrides. Check the actual consumers
+    # and give custom run methods private writable coordinates.
+    if consumers is None:
+        consumers = features
+    private = [
+        i
+        for i, feat in enumerate(consumers)
+        if type(feat) in _BUILTIN_RUNS
+        and ("run" in vars(feat) or type(feat).run is not _BUILTIN_RUNS[type(feat)])
+    ]
     frames = np.ascontiguousarray(frames, dtype=np.float64)
     prepared = []
     for group in groups.values():
@@ -77,9 +85,14 @@ def query_window(features, top, frames, centers):
     )
     step = max(1, min(16, (32 << 20) // max(1, size)))
     for start in range(0, len(centers), step):
-        yield from _batch(
+        rows = _batch(
             features, frames, prepared, start, min(step, len(centers) - start)
         )
+        for row in rows:
+            for i in private:
+                coords, weights = row[i]
+                row[i] = coords.copy(), weights
+            yield row
 
 
 def _batch(features, frames, prepared, start, step):
@@ -111,9 +124,9 @@ def _reference(features, top, frames, focus):
         yield pair
 
 
-def window_rows(features, top, frames, centers):
+def window_rows(features, top, frames, centers, *, consumers=None):
     if os.getenv("NEARL_SHARED_QUERY") == "1":
-        yield from query_window(features, top, frames, centers)
+        yield from query_window(features, top, frames, centers, consumers=consumers)
     else:
         for focus in centers:
             yield _reference(features, top, frames, focus)
