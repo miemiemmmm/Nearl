@@ -170,6 +170,28 @@ private:
   py::object value_;
 };
 
+void check_observable(int id) {
+  switch (static_cast<ObservableType>(id)) {
+#define ACCEPT_ID(name, value)                                                                     \
+  case ObservableType::name:                                                                       \
+    return;
+    NEARL_OBSERVABLE_TYPES(ACCEPT_ID)
+#undef ACCEPT_ID
+  }
+  throw py::value_error("The observable type is not supported");
+}
+
+void check_aggregation(int id) {
+  switch (static_cast<AggregationType>(id)) {
+#define ACCEPT_ID(name, value)                                                                     \
+  case AggregationType::name:                                                                      \
+    return;
+    NEARL_AGGREGATION_TYPES(ACCEPT_ID)
+#undef ACCEPT_ID
+  }
+  throw py::value_error("The aggregation type is not supported");
+}
+
 // Keep the public synchronous API and expose internal deferred variants for the featurizer.
 template <class... Args, class... Extra>
 void bind_action(py::module_ &m, const char *name, CommandExecution (*dispatch)(Args...),
@@ -254,6 +276,8 @@ CommandExecution do_voxelize(FloatInput arr_coords, FloatInput arr_weights, IntI
 CommandExecution do_marching_observers(FloatInput arr_coord, FloatInput arr_weights,
                                        IntInput arr_dims, const float spacing, const float cutoff,
                                        const int type_obs, const int type_agg) {
+  check_observable(type_obs);
+  check_aggregation(type_agg);
   py::buffer_info buf_coord = arr_coord.request();
   py::buffer_info buf_weights = arr_weights.request();
   py::buffer_info buf_dims = arr_dims.request();
@@ -263,24 +287,6 @@ CommandExecution do_marching_observers(FloatInput arr_coord, FloatInput arr_weig
   const int atom_nr = buf_coord.shape[1];
   const int gridpoint_nr = dims[0] * dims[1] * dims[2];
 
-  int supported_mode[OBSERVABLE_COUNT] = SUPPORTED_OBSERVABLES;
-  for (int i = 0; i < OBSERVABLE_COUNT; i++) {
-    if (type_obs == supported_mode[i]) {
-      break;
-    } else if (i == OBSERVABLE_COUNT - 1) {
-      throw py::value_error("The observable type is not supported");
-    }
-  }
-  int supported_agg[AGGREGATION_COUNT] = SUPPORTED_AGGREGATIONS;
-  for (int i = 0; i < AGGREGATION_COUNT; i++) {
-    if (type_agg == supported_agg[i]) {
-      break;
-    } else if (i == AGGREGATION_COUNT - 1) {
-      throw py::value_error("The aggregation type is not supported");
-    }
-  }
-
-  // Current hard coded to 0, 0 for type_obs and type_agg
   CommandExecution result(gridpoint_nr);
   {
     py::gil_scoped_release release;
@@ -316,6 +322,7 @@ CommandExecution do_marching_observers(FloatInput arr_coord, FloatInput arr_weig
 CommandExecution do_traj_voxelize(FloatInput arr_traj, FloatInput arr_weights, IntInput grid_dims,
                                   const float spacing, const float cutoff, const float sigma,
                                   const int type_agg) {
+  check_aggregation(type_agg);
   py::buffer_info buf_traj = arr_traj.request();
   py::buffer_info buf_weights = arr_weights.request();
   py::buffer_info buf_dims = grid_dims.request();
@@ -325,15 +332,6 @@ CommandExecution do_traj_voxelize(FloatInput arr_traj, FloatInput arr_weights, I
   const int frame_nr = buf_traj.shape[0];
   const int atom_nr = buf_traj.shape[1];
   const int gridpoint_nr = dims[0] * dims[1] * dims[2];
-
-  int supported_agg[AGGREGATION_COUNT] = SUPPORTED_AGGREGATIONS;
-  for (int i = 0; i < AGGREGATION_COUNT; i++) {
-    if (type_agg == supported_agg[i]) {
-      break;
-    } else if (i == AGGREGATION_COUNT - 1) {
-      throw py::value_error("The aggregation type is not supported");
-    }
-  }
 
   // Initialize the return array, and launch the computation kernel
   CommandExecution result(gridpoint_nr);
@@ -348,6 +346,7 @@ CommandExecution do_traj_voxelize(FloatInput arr_traj, FloatInput arr_weights, I
 
 
 CommandExecution do_aggregation(FloatInput arr, const int type_agg) {
+  check_aggregation(type_agg);
   py::buffer_info buf_arr = arr.request();
 
   const int frame_nr = buf_arr.shape[0];
@@ -379,6 +378,7 @@ CommandExecution do_summation(FloatInput arr) {
 CommandExecution do_frame_observation(FloatInput coord_arr, FloatInput weight_arr,
                                       IntInput dims_arr, const float spacing, const float cutoff,
                                       const int type_obs) {
+  check_observable(type_obs);
   py::buffer_info buf_coords = coord_arr.request();
   py::buffer_info buf_weights = weight_arr.request();
   py::buffer_info buf_dims = dims_arr.request();
@@ -506,6 +506,7 @@ py::object do_voxelize_dlpack(FloatInput arr_coords, FloatInput arr_weights, Int
 py::object do_traj_voxelize_dlpack(FloatInput arr_traj, FloatInput arr_weights, IntInput grid_dims,
                                    const float spacing, const float cutoff, const float sigma,
                                    const int type_agg, py::object out) {
+  check_aggregation(type_agg);
   py::buffer_info buf_traj = arr_traj.request();
   py::buffer_info buf_weights = arr_weights.request();
   py::buffer_info buf_dims = grid_dims.request();
@@ -514,15 +515,6 @@ py::object do_traj_voxelize_dlpack(FloatInput arr_traj, FloatInput arr_weights, 
   const int *dims = check_grid(buf_traj, buf_weights, buf_dims, true, spacing, cutoff);
   const int frame_nr = buf_traj.shape[0];
   const int atom_nr = buf_traj.shape[1];
-
-  int supported_agg[AGGREGATION_COUNT] = SUPPORTED_AGGREGATIONS;
-  for (int i = 0; i < AGGREGATION_COUNT; i++) {
-    if (type_agg == supported_agg[i]) {
-      break;
-    } else if (i == AGGREGATION_COUNT - 1) {
-      throw py::value_error("The aggregation type is not supported");
-    }
-  }
 
   GridDestination dest(out, dims);
   {
@@ -538,6 +530,8 @@ py::object do_traj_voxelize_dlpack(FloatInput arr_traj, FloatInput arr_weights, 
 py::object do_marching_observers_dlpack(FloatInput arr_coord, FloatInput arr_weights,
                                         IntInput arr_dims, const float spacing, const float cutoff,
                                         const int type_obs, const int type_agg, py::object out) {
+  check_observable(type_obs);
+  check_aggregation(type_agg);
   py::buffer_info buf_coord = arr_coord.request();
   py::buffer_info buf_weights = arr_weights.request();
   py::buffer_info buf_dims = arr_dims.request();
@@ -545,23 +539,6 @@ py::object do_marching_observers_dlpack(FloatInput arr_coord, FloatInput arr_wei
   const int *dims = check_grid(buf_coord, buf_weights, buf_dims, true, spacing, cutoff);
   const int frame_nr = buf_coord.shape[0];
   const int atom_nr = buf_coord.shape[1];
-
-  int supported_mode[OBSERVABLE_COUNT] = SUPPORTED_OBSERVABLES;
-  for (int i = 0; i < OBSERVABLE_COUNT; i++) {
-    if (type_obs == supported_mode[i]) {
-      break;
-    } else if (i == OBSERVABLE_COUNT - 1) {
-      throw py::value_error("The observable type is not supported");
-    }
-  }
-  int supported_agg[AGGREGATION_COUNT] = SUPPORTED_AGGREGATIONS;
-  for (int i = 0; i < AGGREGATION_COUNT; i++) {
-    if (type_agg == supported_agg[i]) {
-      break;
-    } else if (i == AGGREGATION_COUNT - 1) {
-      throw py::value_error("The aggregation type is not supported");
-    }
-  }
 
   GridDestination dest(out, dims);
   {
@@ -577,6 +554,7 @@ py::object do_marching_observers_dlpack(FloatInput arr_coord, FloatInput arr_wei
 py::object do_frame_observation_dlpack(FloatInput coord_arr, FloatInput weight_arr,
                                        IntInput dims_arr, const float spacing, const float cutoff,
                                        const int type_obs, py::object out) {
+  check_observable(type_obs);
   py::buffer_info buf_coords = coord_arr.request();
   py::buffer_info buf_weights = weight_arr.request();
   py::buffer_info buf_dims = dims_arr.request();
@@ -596,6 +574,15 @@ py::object do_frame_observation_dlpack(FloatInput coord_arr, FloatInput weight_a
 
 
 PYBIND11_MODULE(all_actions, m) {
+  auto observable = py::enum_<ObservableType>(m, "ObservableType");
+#define BIND_ID(name, id) observable.value(#name, ObservableType::name);
+  NEARL_OBSERVABLE_TYPES(BIND_ID)
+#undef BIND_ID
+  auto aggregation = py::enum_<AggregationType>(m, "AggregationType");
+#define BIND_ID(name, id) aggregation.value(#name, AggregationType::name);
+  NEARL_AGGREGATION_TYPES(BIND_ID)
+#undef BIND_ID
+
   py::class_<CommandExecution>(m, "_CommandExecution").def("result", &CommandExecution::result);
   m.def("_reference_voxelize", &reference_voxelize);
   bind_action(m, "frame_voxelize", &do_voxelize, py::arg("coords"), py::arg("weights"),
