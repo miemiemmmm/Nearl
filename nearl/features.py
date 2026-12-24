@@ -3,6 +3,8 @@ import os
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
+from threading import get_ident
 from typing import ClassVar
 
 import h5py
@@ -164,10 +166,24 @@ class Feature:
     # - outshape: The shape of the output array
     # - force_recache: The boolean flag to force recache the weights
 
-    # Class-level cache of topology-derived atom properties (resids, atomic_numbers).
-    # These depend only on the topology, not on the per-feature selection, so they
-    # can be computed once per trajectory and shared across all features.
+    # Only active producers own entries. Direct cache() calls must observe
+    # same-size edits to custom topologies, even when object identity is stable.
     _topology_cache: ClassVar[dict] = {}
+
+    @staticmethod
+    @contextmanager
+    def _cache_scope(enabled=True):
+        """Share columns within one synchronous producer pass per thread."""
+        key = get_ident()
+        previous = Feature._topology_cache.pop(key, None)
+        if enabled:
+            Feature._topology_cache[key] = {}
+        try:
+            yield
+        finally:
+            Feature._topology_cache.pop(key, None)
+            if previous is not None:
+                Feature._topology_cache[key] = previous
 
     # Accumulated GPU busy time (dispatch-to-collection window), shared across all features.
     gpu_busy_seconds = 0.0
@@ -425,23 +441,21 @@ class Feature:
         # per-feature selection. Compute them once per topology and share the
         # result across all features to avoid re-iterating trajectory.top.atoms.
         top = trajectory.top
-        # Keep a single strong reference because pytraj topologies do not
-        # support weak references and Python can recycle a dead object's id.
-        # Concurrent producers may evict each other, but each reads one tuple.
-        cached = Feature._topology_cache.get("last")
-        shape = (top.n_atoms, getattr(top, "n_residues", None))
+        scope = Feature._topology_cache.get(get_ident())
+        cached = scope.get("columns") if scope is not None else None
         if (
             self.force_recache
             or cached is None
             or cached[0] is not top
-            or cached[1] != shape
+            or len(cached[1]) != top.n_atoms
         ):
             atoms = list(top.atoms)
             resids = np.array([i.resid for i in atoms], dtype=int)
             atomic_numbers = np.array([i.atomic_number for i in atoms], dtype=int)
-            Feature._topology_cache["last"] = (top, shape, resids, atomic_numbers)
+            if scope is not None:
+                scope["columns"] = (top, resids, atomic_numbers)
         else:
-            _, _, resids, atomic_numbers = cached
+            _, resids, atomic_numbers = cached
         self.resids = resids
         self.atomic_numbers = atomic_numbers
 

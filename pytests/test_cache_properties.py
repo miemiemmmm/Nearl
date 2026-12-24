@@ -284,20 +284,21 @@ def test_dynamic_weights_reuse_topology(monkeypatch):
 
     monkeypatch.setattr(Feature, "_topology_cache", {})
     traj = SimpleNamespace(top=CountingTop())
-    for name in (
-        "mass",
-        "radius",
-        "hydrophobicity",
-        "atomic_number",
-        "residue_id",
-        "heavy_atom",
-    ):
-        feature = DensityFlow(weight_type=name)
-        feature.cache(traj)
-        independent = SimpleNamespace(top=CountingTop())
-        np.testing.assert_array_equal(
-            feature.cached_array, cached(independent, name), strict=True
-        )
+    with Feature._cache_scope():
+        for name in (
+            "mass",
+            "radius",
+            "hydrophobicity",
+            "atomic_number",
+            "residue_id",
+            "heavy_atom",
+        ):
+            feature = DensityFlow(weight_type=name)
+            feature.cache(traj)
+            independent = SimpleNamespace(top=CountingTop())
+            np.testing.assert_array_equal(
+                feature.cached_array, cached(independent, name), strict=True
+            )
     assert traj.top.reads == 1
 
 
@@ -342,3 +343,52 @@ def test_dynamic_weights_match_direct_properties(traj, name):
     np.testing.assert_array_equal(
         feature.cached_array, cached(traj, name, **kwargs), strict=True
     )
+
+
+def test_direct_dynamic_cache_observes_in_place_edits():
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow
+
+    atom = SimpleNamespace(atomic_number=1, resid=0)
+    traj = SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom]))
+    feat = DensityFlow(weight_type="atomic_number")
+    feat.cache(traj)
+    atom.atomic_number = 8
+    atom.resid = 3
+    feat.cache(traj)
+    np.testing.assert_array_equal(feat.cached_array, [8])
+    np.testing.assert_array_equal(feat.resids, [3])
+
+
+def test_custom_cache_can_edit_topology_between_channels():
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow
+    from nearl.featurizer import _cache_features
+
+    class Edit:
+        def cache(self, traj):
+            traj.top.atoms[0].atomic_number = 8
+
+    atom = SimpleNamespace(atomic_number=1, resid=0)
+    traj = SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom]))
+    before = DensityFlow(weight_type="atomic_number")
+    after = DensityFlow(weight_type="atomic_number")
+    _cache_features([before, Edit(), after], traj, 0)
+    np.testing.assert_array_equal(before.cached_array, [1])
+    np.testing.assert_array_equal(after.cached_array, [8])
+
+
+def test_failure_releases_scoped_columns(monkeypatch):
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow, Feature
+    from nearl.featurizer import _cache_features
+
+    monkeypatch.setattr(Feature, "_topology_cache", {})
+    atom = SimpleNamespace(atomic_number=2, resid=0)
+    traj = SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom]))
+    with pytest.raises(KeyError):
+        _cache_features([DensityFlow(weight_type="radius")], traj, 0)
+    assert not Feature._topology_cache
