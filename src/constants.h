@@ -16,42 +16,34 @@
 
 // MATH
 #define SQRT_2_PI 2.5066282746310002f
-
-
-// Obervable types
-#define OBSERVABLE_COUNT 9
-#define SUPPORTED_OBSERVABLES {1, 2, 3, 11, 12, 13, 14, 15, 16}
-
-//////////////////////////////////////////////////////////////////////
-// Hard-coded supported observable and aggregation types
-// Direct Count-based Observables
-// existence_device  1
-// direct_count_device  2
-// distinct_count  3
-
-// Weight-based Observables
-// mean_distance_device  11
-// cumulative_weight_device  12
-// density_device  13
-// dispersion_device  14
-// eccentricity_device  15
-// radius_of_gyration_device  16
-//////////////////////////////////////////////////////////////////////
-
-// Aggregation types
-#define AGGREGATION_COUNT 8
-#define SUPPORTED_AGGREGATIONS {1, 2, 3, 4, 5, 6, 7, 8}
 #define INFORMATION_ENTROPY_BINS 16
 
-//////////////////////////////////////////////////////////////////////
-// mean  1
-// standard_deviation 2
-// median  3
-// variance 4
-// max 5
-// min 6
-// information_entropy 7
-// drift 8
-//////////////////////////////////////////////////////////////////////
+// Stable IDs used in saved feature configurations. Each list drives the
+// native enum, Python bindings and input validation.
+#define NEARL_OBSERVABLE_TYPES(X)                                                                  \
+  X(EXISTENCE, 1)                                                                                  \
+  X(DIRECT_COUNT, 2)                                                                               \
+  X(DISTINCT_COUNT, 3)                                                                             \
+  X(MEAN_DISTANCE, 11)                                                                             \
+  X(CUMULATIVE_WEIGHT, 12)                                                                         \
+  X(DENSITY, 13)                                                                                   \
+  X(DISPERSION, 14)                                                                                \
+  X(ECCENTRICITY, 15)                                                                              \
+  X(RADIUS_OF_GYRATION, 16)
+
+#define NEARL_AGGREGATION_TYPES(X)                                                                 \
+  X(MEAN, 1)                                                                                       \
+  X(STANDARD_DEVIATION, 2)                                                                         \
+  X(MEDIAN, 3)                                                                                     \
+  X(VARIANCE, 4)                                                                                   \
+  X(MAX, 5)                                                                                        \
+  X(MIN, 6)                                                                                        \
+  X(INFORMATION_ENTROPY, 7)                                                                        \
+  X(DRIFT, 8)
+
+#define NEARL_ENUM_ENTRY(name, value) name = value,
+enum class ObservableType : int { NEARL_OBSERVABLE_TYPES(NEARL_ENUM_ENTRY) };
+enum class AggregationType : int { NEARL_AGGREGATION_TYPES(NEARL_ENUM_ENTRY) };
+#undef NEARL_ENUM_ENTRY
 
 #endif

@@ -397,3 +397,13 @@ def test_importing_a_buffer_does_not_leak_its_storage(wrap, device_context):
         one_round()
     gc.collect()
     assert torch.cuda.memory_allocated() == before
+
+
+@pytest.mark.parametrize("obs,agg", [(4, 1), (13, 9)])
+def test_invalid_type_leaves_output_untouched(obs, agg):
+    out = torch.full(DIMS, 17.0, device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="type is not supported"):
+        commands.marching_observer_dlpack(
+            TRAJ, WEIGHTS_TRAJ, DIMS, SPACING, CUTOFF, obs, agg, out=out
+        )
+    assert torch.all(out == 17.0)

@@ -16,6 +16,7 @@ from . import (  # local modules   # local static methods/objects
     log,
     utils,
 )
+from ._feature_types import SUPPORTED_AGGREGATION, SUPPORTED_OBSERVATION
 
 # chemtools pulls in rdkit and openbabel (~110 ms). Only the chemistry-label
 # features need it, so it is imported in the five cache() methods that do.
@@ -80,33 +81,6 @@ SUPPORTED_FEATURES = {
     "backboneness": 26,
     "sidechainness": 27,
     "atom_type": 28,
-}
-
-
-# Hardcoded maps in the C++ level code
-SUPPORTED_AGGREGATION = {
-    "mean": 1,
-    "standard_deviation": 2,
-    "median": 3,
-    "variance": 4,
-    "max": 5,
-    "min": 6,
-    "information_entropy": 7,
-    "drift": 8,
-}
-
-
-# Hardcoded maps in the C++ level code
-SUPPORTED_OBSERVATION = {
-    "existence": 1,
-    "direct_count": 2,
-    "distinct_count": 3,
-    "mean_distance": 11,
-    "cumulative_weight": 12,
-    "density": 13,
-    "dispersion": 14,
-    "eccentricity": 15,
-    "radius_of_gyration": 16,
 }
 
 

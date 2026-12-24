@@ -498,27 +498,27 @@ __device__ __forceinline__ float radius_of_gyration_device(const float *coord,
 // TypeObs is a compile-time template param, not a runtime switch, so each
 // instantiation compiles just one branch -- run_marching_observer_frames
 // picks the instantiation to launch from the runtime type_obs.
-template <int TypeObs>
+template <ObservableType TypeObs>
 __device__ __forceinline__ float
 make_observation_device(const float *coord, const ObserverCells &cells, const float *weight_framei,
                         const float cutoff) {
-  if constexpr (TypeObs == 1) {
+  if constexpr (TypeObs == ObservableType::EXISTENCE) {
     return existence_device(coord, cells, cutoff);
-  } else if constexpr (TypeObs == 2) {
+  } else if constexpr (TypeObs == ObservableType::DIRECT_COUNT) {
     return direct_count_device(coord, cells, cutoff);
-  } else if constexpr (TypeObs == 3) {
+  } else if constexpr (TypeObs == ObservableType::DISTINCT_COUNT) {
     return distinct_count_device(coord, cells, weight_framei, cutoff);
-  } else if constexpr (TypeObs == 11) {
+  } else if constexpr (TypeObs == ObservableType::MEAN_DISTANCE) {
     return mean_distance_device(coord, cells, weight_framei, cutoff);
-  } else if constexpr (TypeObs == 12) {
+  } else if constexpr (TypeObs == ObservableType::CUMULATIVE_WEIGHT) {
     return cumulative_weight_device(coord, cells, weight_framei, cutoff);
-  } else if constexpr (TypeObs == 13) {
+  } else if constexpr (TypeObs == ObservableType::DENSITY) {
     return density_device(coord, cells, weight_framei, cutoff);
-  } else if constexpr (TypeObs == 14) {
+  } else if constexpr (TypeObs == ObservableType::DISPERSION) {
     return dispersion_device(coord, cells, weight_framei, cutoff);
-  } else if constexpr (TypeObs == 15) {
+  } else if constexpr (TypeObs == ObservableType::ECCENTRICITY) {
     return eccentricity_device(coord, cells, weight_framei, cutoff);
-  } else if constexpr (TypeObs == 16) {
+  } else if constexpr (TypeObs == ObservableType::RADIUS_OF_GYRATION) {
     return radius_of_gyration_device(coord, cells, weight_framei, cutoff);
   } else {
     return 0.0f; // unsupported TypeObs
@@ -528,7 +528,7 @@ make_observation_device(const float *coord, const ObserverCells &cells, const fl
 
 // Computes the observable at one grid point. Templated on TypeObs; run_marching_observer_frames
 // picks which instantiation to launch from the runtime type_obs.
-template <int TypeObs>
+template <ObservableType TypeObs>
 __global__ void
 marching_observer_global(float *mobs_ret, const float *coord_frame, const float *weight_frame,
                          int3 dims, const float spacing, const int frame_number, const int atomnr,
@@ -603,7 +603,8 @@ run_marching_observer_frames(DeviceContext *ctx, cudaStream_t stream, const floa
   // existence_device/direct_count_device (types 1, 2) never read weight_framei --
   // skip staging and uploading weights for them rather than paying for a
   // transfer whose result the kernel never touches.
-  if (type_obs != 1 && type_obs != 2) {
+  const auto observable = static_cast<ObservableType>(type_obs);
+  if (observable != ObservableType::EXISTENCE && observable != ObservableType::DIRECT_COUNT) {
     copy_h2d_async(ctx, bufs.weights_device, weights, frame_atom_count * sizeof(float),
                    BufferSlot::WEIGHTS, stream);
   }
@@ -620,36 +621,13 @@ run_marching_observer_frames(DeviceContext *ctx, cudaStream_t stream, const floa
       bufs.output_device, bufs.coords_device, bufs.weights_device, dims3, spacing, frame_number,   \
       atomnr, cutoff, bufs.cell_buffers.cell_start, bufs.cell_buffers.sorted_atoms,                \
       cell_grid.dims, cell_grid.min, cell_grid.cell_size, cell_grid.cell_count)
-  switch (type_obs) {
-  case 1:
-    LAUNCH_MARCHING_OBSERVER(1);
+  switch (observable) {
+#define LAUNCH_CASE(name, value)                                                                   \
+  case ObservableType::name:                                                                       \
+    LAUNCH_MARCHING_OBSERVER(ObservableType::name);                                                \
     break;
-  case 2:
-    LAUNCH_MARCHING_OBSERVER(2);
-    break;
-  case 3:
-    LAUNCH_MARCHING_OBSERVER(3);
-    break;
-  case 11:
-    LAUNCH_MARCHING_OBSERVER(11);
-    break;
-  case 12:
-    LAUNCH_MARCHING_OBSERVER(12);
-    break;
-  case 13:
-    LAUNCH_MARCHING_OBSERVER(13);
-    break;
-  case 14:
-    LAUNCH_MARCHING_OBSERVER(14);
-    break;
-  case 15:
-    LAUNCH_MARCHING_OBSERVER(15);
-    break;
-  case 16:
-    LAUNCH_MARCHING_OBSERVER(16);
-    break;
-  default:
-    break; // unsupported type_obs: output_device stays zero-initialized
+    NEARL_OBSERVABLE_TYPES(LAUNCH_CASE)
+#undef LAUNCH_CASE
   }
 #undef LAUNCH_MARCHING_OBSERVER
   CUDA_CHECK_KERNEL();
