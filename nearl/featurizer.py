@@ -26,11 +26,7 @@ logger = logging.getLogger(__name__)
 
 def _cache_features(channels, trajectory, tid):
     # A custom cache may edit the topology between channel calls.
-    builtin = all(
-        type(feat).__module__ == features.__name__ and "cache" not in vars(feat)
-        for feat in channels
-    )
-    with features.Feature._cache_scope(enabled=builtin):
+    with features.Feature._cache_scope(enabled=features._can_share_topology(channels)):
         for feat in channels:
             if config.verbose():
                 log(

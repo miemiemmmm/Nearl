@@ -1600,6 +1600,14 @@ class DynamicFeature(Feature):
         Take the required weight type (self.weight_type) and cache the weights for each atom in the trajectory
         """
         super().cache(trajectory)  # Obtain the atomic number and residue IDs
+        if (
+            cache_properties is not _BUILTIN_CACHE_PROPERTIES
+            or Feature.cache is not _BUILTIN_CACHES[Feature]
+        ):
+            self.cached_array = cache_properties(
+                trajectory, self.weight_type, **self.feature_args
+            )
+            return
         self.cached_array = _property_weights(
             trajectory,
             self.weight_type,
@@ -2157,6 +2165,29 @@ class LabelPCDT(LabelAffinity):
         result = self.base_value * (1 - 0.1 * penalty)
 
         return (result,)
+
+
+# Capture the original methods here, before applications can override a cache
+# and then import the producer. Some dynamic properties also call static caches.
+_BUILTIN_CACHE_PROPERTIES = cache_properties
+_BUILTIN_CACHES = {
+    cls: cls.cache
+    for cls in tuple(globals().values())
+    if isinstance(cls, type) and issubclass(cls, Feature)
+}
+
+
+def _can_share_topology(channels):
+    if cache_properties is not _BUILTIN_CACHE_PROPERTIES:
+        return False
+    if any(cls.cache is not method for cls, method in _BUILTIN_CACHES.items()):
+        return False
+    return all(
+        type(feat) in _BUILTIN_CACHES
+        and "cache" not in vars(feat)
+        and not (type(feat) is PartialCharge and feat.charge_type == "external")
+        for feat in channels
+    )
 
 
 ###############################################################################
