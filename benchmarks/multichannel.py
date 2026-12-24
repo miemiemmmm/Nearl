@@ -4,7 +4,9 @@ Run from the checkout with PYTHONPATH=. and the local extensions built.
 The default host probe includes a cold cache pass, a second warm cache pass,
 and one timed query pass. Use --pipeline for a separate Featurizer.run() to
 uncompressed HDF5 including loading and configuration. Each repetition gets
-new trajectory objects. Filesystem caches are not flushed. Inputs retain
+new trajectory objects. Pipeline timing includes a finite-value scan on the
+writer thread before each dump. The HDF5 readback runs outside timing.
+Filesystem caches are not flushed. Inputs retain
 their original dtype by default. Also run --float64 to model pytraj's native
 coordinate buffers without implicit casts in the query. On revisions with
 shared queries, set NEARL_SHARED_QUERY=1 to opt in for both modes. Examples:
@@ -123,28 +125,13 @@ def query(features, traj, centers):
             feature.query(traj.top, traj.xyz, center)
 
 
-def checked_run(engine):
-    # Feature.dump replaces NaNs with zeros. Record the warning on the writer
-    # thread and raise on the main thread once the pipeline has shut down.
-    replaced = False
-
-    def detect(record):
-        nonlocal replaced
-        if (
-            record.levelno >= logging.WARNING
-            and "NaN values in the result array" in record.getMessage()
-        ):
-            replaced = True
-        return True
-
-    logger = logging.getLogger("nearl.features")
-    logger.addFilter(detect)
-    try:
-        engine.run()
-    finally:
-        logger.removeFilter(detect)
-    if replaced:
-        raise ValueError("NaN values replaced before HDF5 output")
+class BenchmarkFeaturizer(Featurizer):
+    def _dump_result(self, feature, result):
+        # Feature.dump replaces NaNs with zeros. Check the original grid on
+        # the writer thread while it still owns the unmodified result.
+        if not np.isfinite(result).all():
+            raise ValueError(f"Non-finite grid for {feature.outkey} before HDF5")
+        super()._dump_result(feature, result)
 
 
 def measure(args, outfile):
@@ -152,7 +139,7 @@ def measure(args, outfile):
     start = clock()
     traj, centers = load(args.dusk, args.sites, getattr(args, "float64", False))
     row = {"load_s": clock() - start}
-    engine = Featurizer(
+    engine = BenchmarkFeaturizer(
         dict(
             dimensions=args.dims,
             lengths=12.0,
@@ -175,7 +162,7 @@ def measure(args, outfile):
                 [(traj,)], trajtype=lambda t, **kw: t, trajids=[traj.identity]
             )
         )
-        checked_run(engine)
+        engine.run()
         row["pipeline_s"] = elapsed = clock() - start
         row["output_bytes"] = outfile.stat().st_size
         with h5py.File(outfile, "r") as data:

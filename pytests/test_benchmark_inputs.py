@@ -1,9 +1,11 @@
 """Check CUDA benchmark inputs even on a CPU-only installation."""
 
+import logging
 import runpy
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from nearl import commands
 
@@ -62,19 +64,35 @@ def test_host_probe_consumes_shared_queries(monkeypatch):
     assert seen == [(3, 1), (3, 2), (4, 1), (4, 2)]
 
 
-def test_pipeline_probe_rejects_replaced_nans(tmp_path, monkeypatch):
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_pipeline_probe_rejects_nonfinite_before_dump(tmp_path, monkeypatch, value):
     from argparse import Namespace
-
-    import pytest
 
     script = Path(__file__).parents[1] / "benchmarks/multichannel.py"
     bench = runpy.run_path(str(script))
     monkeypatch.setattr(bench["Feature"], "_topology_cache", {})
 
-    def simulate_run(engine):
-        engine.FEATURESPACE[0].dump(np.full((8, 8, 8), np.nan, np.float32))
-
-    monkeypatch.setattr(bench["Featurizer"], "run", simulate_run)
+    monkeypatch.setattr(logging.getLogger("nearl.features"), "disabled", True)
+    monkeypatch.setattr(commands, "init_context", lambda: None)
+    monkeypatch.setattr(
+        commands, "density_flow", lambda *_: np.full((8, 8, 8), value, np.float32)
+    )
     args = Namespace(dusk=None, sites=1, dims=8, channels=1, pipeline=True)
-    with pytest.raises(ValueError, match="NaN"):
+    with pytest.raises(ValueError, match="Non-finite grid for mass before HDF5"):
         bench["measure"](args, tmp_path / "output.h5")
+
+
+def test_pipeline_probe_writes_finite_grids(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    script = Path(__file__).parents[1] / "benchmarks/multichannel.py"
+    bench = runpy.run_path(str(script))
+    monkeypatch.setattr(bench["Feature"], "_topology_cache", {})
+    monkeypatch.setattr(commands, "init_context", lambda: None)
+    monkeypatch.setattr(
+        commands, "density_flow", lambda *_: np.ones((8, 8, 8), np.float32)
+    )
+    args = Namespace(dusk=None, sites=2, dims=8, channels=2, pipeline=True)
+    row = bench["measure"](args, tmp_path / "output.h5")
+    assert row["output_bytes"] > 0
+    assert row["observers"] == 2
