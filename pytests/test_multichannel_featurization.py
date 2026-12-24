@@ -127,8 +127,10 @@ def _isolate_cache(monkeypatch):
 
 
 @pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("shared", ["0", "1"])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_multichannel_queries(monkeypatch, reverse, threads):
+def test_multichannel_queries(monkeypatch, reverse, threads, shared):
+    monkeypatch.setenv("NEARL_SHARED_QUERY", shared)
     channels = _channels()
     if reverse:
         channels = dict(reversed(channels.items()))
@@ -179,11 +181,16 @@ def test_empty_query_preserves_pending_sample():
         np.testing.assert_array_equal(got, want, strict=True)
 
 
-def test_multichannel_grids_match_independent_inputs(tmp_path):
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("shared", ["0", "1"])
+def test_multichannel_grids_match_independent_inputs(
+    tmp_path, monkeypatch, threads, shared
+):
+    monkeypatch.setenv("NEARL_SHARED_QUERY", shared)
     pytest.importorskip("nearl.all_actions")
     outfile = tmp_path / "channels.h5"
     channels = _channels()
-    _pipeline(channels, str(outfile), ("a",)).run()
+    _pipeline(channels, str(outfile), ("a",), threads).run()
     with h5py.File(outfile) as data:
         for name, feature in channels.items():
             expected = np.stack(
@@ -193,3 +200,83 @@ def test_multichannel_grids_match_independent_inputs(tmp_path):
             np.testing.assert_allclose(
                 data[name][:], expected, atol=2e-6, rtol=1e-5, err_msg=name
             )
+
+
+@pytest.mark.parametrize("byres", [True, False])
+def test_shared_window(byres):
+    from nearl._shared import query_window
+
+    traj = _Trajectory("b", "b")
+    channels = _channels()
+    _pipeline(channels)
+    group = list(channels.values())[:3]
+    for feature in group:
+        feature.selection = [0, 2]
+        feature.byres = byres
+        feature.MAX_ALLOWED_ATOMS = 2
+        feature.dims = np.array([8, 10, 12])
+        feature.cache(traj)
+    group[0].cached_array *= -1
+    frames = traj.xyz.astype(np.float64)
+    centers = np.vstack([np.tile(FOCI, (8, 1)), [100, 100, 100]])
+    result = list(query_window(group, traj.top, frames, centers))
+    assert len(result) == 17
+    for focus, row in zip(centers, result):
+        assert row[0][0] is row[1][0]
+        for feature, pair in zip(group, row):
+            for actual, expected in zip(pair, feature.query(traj.top, frames, focus)):
+                np.testing.assert_array_equal(actual, expected, strict=True)
+
+
+def test_native_rejects_bad_columns():
+    from nearl import host_actions
+
+    with pytest.raises(ValueError):
+        host_actions.query_observers(
+            XYZ,
+            np.zeros((2, 3, 3)),
+            np.ones(5, bool),
+            np.arange(5),
+            False,
+            np.ones((3, 4)),
+            2,
+            99999.0,
+        )
+
+
+def test_custom_query_preserves_order_and_exception(monkeypatch):
+    from nearl._shared import window_rows
+
+    monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
+    traj = _Trajectory("a", "a")
+    channels = _channels()
+    _pipeline(channels)
+    group = list(channels.values())[:3]
+    for feature in group:
+        feature.cache(traj)
+
+    def fail(*args):
+        raise RuntimeError("custom query")
+
+    group[-1].query = fail
+    row = iter(next(window_rows(group, traj.top, traj.xyz, FOCI)))
+    first = next(row)
+    second = next(row)
+    assert first[0] is not second[0]
+    with pytest.raises(RuntimeError, match="custom query"):
+        next(row)
+
+
+def test_patched_query_is_not_bypassed(monkeypatch):
+    from nearl._shared import query_window
+
+    traj = _Trajectory("a", "a")
+    channels = _channels()
+    _pipeline(channels)
+    group = list(channels.values())[:2]
+    for feature in group:
+        feature.cache(traj)
+    monkeypatch.setattr(DensityFlow, "query", lambda self, *args: self.outkey)
+    assert [list(row) for row in query_window(group, traj.top, traj.xyz, FOCI)] == [
+        ["element", "carbon"]
+    ] * len(FOCI)

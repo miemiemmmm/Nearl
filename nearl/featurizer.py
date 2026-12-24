@@ -8,6 +8,7 @@ import time
 import numpy as np
 
 from . import config, constants, features, log, utils
+from ._shared import window_rows
 from .pipeline import (
     _ERROR,
     _SENTINEL,
@@ -890,16 +891,11 @@ class Featurizer:
                     self.frame_slice = self.FRAMESLICES[bid]
                     frames = self.traj.xyz[self.FRAMESLICES[bid]]
                     if self.FOCALNUMBER > 0:
-                        # After determineing each focus point, run the featurizer for each focus point
-                        for pid in range(self.FOCALNUMBER):
-                            focal_point = self.FOCALPOINTS[bid, pid]
-                            # Crop the trajectory and send the coordinates/trajectory to the featurizer
-                            for fidx in range(self.FEATURENUMBER):
-                                with nvtx_range("query", category="query"):
-                                    queried = self.FEATURESPACE[fidx].query(
-                                        self.top, frames, focal_point
-                                    )
-                                buffer.put((self.FEATURESPACE[fidx], queried))
+                        for row in window_rows(
+                            self.FEATURESPACE, self.top, frames, self.FOCALPOINTS[bid]
+                        ):
+                            for feat, queried in zip(self.FEATURESPACE, row):
+                                buffer.put((feat, queried))
                                 task_count += 1
                     else:
                         # No focal points: focal-point-independent features
@@ -990,18 +986,14 @@ class Featurizer:
                     worker.frame_slice = worker.FRAMESLICES[bid]
                     frames = worker.traj.xyz[worker.FRAMESLICES[bid]]
                     if worker.FOCALNUMBER > 0:
-                        # After determineing each focus point, run the featurizer for each focus point
-                        for pid in range(worker.FOCALNUMBER):
-                            focal_point = worker.FOCALPOINTS[bid, pid]
-                            # One atomic bundle per sample keeps output rows in
-                            # sample order across producers.
-                            bundle = []
-                            for fidx in range(self.FEATURENUMBER):
-                                with nvtx_range("query", category="query"):
-                                    queried = worker.features[fidx].query(
-                                        worker.traj.top, frames, focal_point
-                                    )
-                                bundle.append((self.FEATURESPACE[fidx], queried))
+                        for row in window_rows(
+                            worker.features,
+                            worker.traj.top,
+                            frames,
+                            worker.FOCALPOINTS[bid],
+                        ):
+                            # Keep samples atomic across producers.
+                            bundle = list(zip(self.FEATURESPACE, row))
                             buffer.put(bundle)
                             task_count += len(bundle)
                     else:
