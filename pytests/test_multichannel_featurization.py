@@ -1,0 +1,195 @@
+"""Regression contract for sharing spatial queries and batching feature channels."""
+
+from collections import defaultdict
+from types import SimpleNamespace
+
+import h5py
+import numpy as np
+import pytest
+
+from nearl.features import DensityFlow, Feature, MarchingObservers
+from nearl.featurizer import Featurizer
+from nearl.io.trajloader import TrajectoryLoader
+
+FOCI = np.array([[0, 0, 0], [3, -1, 1]], dtype=np.float32)
+# With padding 1 the faces at +/-5 are excluded. The second frame is
+# empty at the first focus. Atom 1 can return through residue expansion.
+XYZ = np.array(
+    [
+        [[0, 0, 0], [-5, 0, 0], [1, -1, 2], [0, 5, 0], [0, 0, 4.5]],
+        [[6, 0, 0], [7, 0, 0], [5, 1, 1], [0, 0, -5], [0, -6, 0]],
+        [[-2, 1, 0], [2, 1, 0], [9, 0, 0], [0, 1, -1], [1, 1, 1]],
+    ],
+    dtype=np.float32,
+)
+XYZ = np.concatenate([XYZ, XYZ[::-1] + np.array([1, 0, -1])]).astype(np.float32)
+ELEMENTS = {"a": [6, 8, 7, 1, 16], "b": [8, 6, 1, 16, 7]}
+RESIDS = {"a": [0, 0, 1, 1, 2], "b": [0, 1, 1, 2, 2]}
+
+
+class _Trajectory:
+    def __init__(self, traj_file, top_file, **kwargs):
+        self.identity = self.traj_file = traj_file
+        self.top_file = top_file
+        self.xyz = XYZ.copy()
+        self.n_frames, self.n_atoms = self.xyz.shape[:2]
+        atoms = [
+            SimpleNamespace(index=i, resid=r, atomic_number=z)
+            for i, (r, z) in enumerate(zip(RESIDS[traj_file], ELEMENTS[traj_file]))
+        ]
+        self.top = SimpleNamespace(n_atoms=self.n_atoms, atoms=atoms)
+
+
+def _channels():
+    channels = {
+        "element": DensityFlow(weight_type="atomic_number"),
+        "carbon": DensityFlow(weight_type="atom_type", element_type=6),
+        "oxygen": DensityFlow(weight_type="atom_type", element_type=8),
+        "index": DensityFlow(weight_type="atomic_id", agg="max"),
+        "observer": MarchingObservers(
+            weight_type="atomic_number", obs="cumulative_weight"
+        ),
+        "selected": DensityFlow(weight_type="atomic_number", selection=[0, 2]),
+        "expanded": DensityFlow(
+            weight_type="atomic_number", selection=[0, 2], byres=True
+        ),
+        "tight": DensityFlow(weight_type="atomic_number", padding=0.25),
+        "limited": DensityFlow(weight_type="atomic_number"),
+    }
+    channels["limited"].MAX_ALLOWED_ATOMS = 2
+    for name, feature in channels.items():
+        feature.outkey = name
+    return channels
+
+
+def _pipeline(channels, outfile="", systems=("a", "b"), threads=1):
+    engine = Featurizer(
+        parms=dict(
+            dimensions=8,
+            spacing=1.0,
+            padding=1.0,
+            cutoff=2.0,
+            sigma=1.0,
+            time_window=3,
+            producer_threads=threads,
+            device_context=False,
+            **({"outfile": outfile} if outfile else {}),
+        )
+    )
+    for feature in channels.values():
+        engine.register_feature(feature)
+    engine.register_focus(FOCI.copy(), "absolute")
+    engine.register_trajloader(
+        TrajectoryLoader(
+            [(s, s) for s in systems], trajtype=_Trajectory, trajids=list(systems)
+        )
+    )
+    return engine
+
+
+def _reference(name, system, frames, focus):
+    """Scalar specification independent of Nearl's crop, cache and gather."""
+    radius = 4.25 if name == "tight" else 5
+    residues = RESIDS[system]
+    rows = []
+    for frame in frames:
+        ids = [i for i, point in enumerate(frame) if all(abs(point - focus) < radius)]
+        if name in ("selected", "expanded"):
+            ids = [i for i in ids if i in (0, 2)]
+        if name == "expanded":
+            keep = {residues[i] for i in ids}
+            ids = [i for i, r in enumerate(residues) if r in keep]
+        rows.append(ids[:2] if name == "limited" else ids)
+    width = max(map(len, rows))
+    coords = np.full((len(frames), width, 3), 99999.0, np.float32)
+    weights = np.zeros((len(frames), width), np.float32)
+    for t, ids in enumerate(rows):
+        for j, i in enumerate(ids):
+            coords[t, j] = frames[t, i] - focus + 3.5
+            z = ELEMENTS[system][i]
+            if name in ("carbon", "oxygen"):
+                weights[t, j] = z == (6 if name == "carbon" else 8)
+            else:
+                weights[t, j] = i if name == "index" else z
+    return coords, weights.ravel()
+
+
+def _samples(systems):
+    for system in systems:
+        for window in np.split(XYZ, 2):
+            for focus in FOCI:
+                yield system, window, focus
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cache(monkeypatch):
+    monkeypatch.setattr(Feature, "_topology_cache", {})
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_multichannel_queries(monkeypatch, reverse, threads):
+    channels = _channels()
+    if reverse:
+        channels = dict(reversed(channels.items()))
+    received = defaultdict(list)
+
+    def record(feature, coords, weights):
+        received[feature.outkey].append((coords.copy(), weights.copy()))
+        return np.zeros((8, 8, 8), np.float32)
+
+    for cls in (DensityFlow, MarchingObservers):
+        monkeypatch.setattr(cls, "run", record)
+        monkeypatch.setattr(cls, "dump", lambda self, result: None)
+    _pipeline(channels, threads=threads).run()
+    assert received.keys() == channels.keys()
+    samples = list(_samples(("a", "b")))
+    if threads > 1:
+        # Only the element channel defines the permutation. Reordering
+        # channels separately would hide misaligned rows in the output.
+        def signature(pair):
+            return tuple(array.tobytes() for array in pair)
+
+        lookup = {
+            signature(_reference("element", *sample)): sample for sample in samples
+        }
+        assert len(lookup) == len(samples)
+        samples = [lookup.pop(signature(pair)) for pair in received["element"]]
+        assert not lookup
+    for name, tasks in received.items():
+        assert len(tasks) == len(samples)
+        for row, (actual, sample) in enumerate(zip(tasks, samples)):
+            for got, want in zip(actual, _reference(name, *sample)):
+                np.testing.assert_array_equal(
+                    got, want, strict=True, err_msg=f"{name} row {row}"
+                )
+
+
+def test_empty_query_preserves_pending_sample():
+    feature = _channels()["expanded"]
+    _pipeline({"expanded": feature})
+    traj = _Trajectory("a", "a")
+    feature.cache(traj)
+    pending = feature.query(traj.top, traj.xyz[:3], FOCI[0])
+    empty = feature.query(traj.top, traj.xyz[:3], np.full(3, 100.0))
+    assert empty[0].shape == (3, 0, 3)
+    assert empty[1].shape == (0,)
+    feature.query(traj.top, traj.xyz[3:], FOCI[1])
+    for got, want in zip(pending, _reference("expanded", "a", XYZ[:3], FOCI[0])):
+        np.testing.assert_array_equal(got, want, strict=True)
+
+
+def test_multichannel_grids_match_independent_inputs(tmp_path):
+    pytest.importorskip("nearl.all_actions")
+    outfile = tmp_path / "channels.h5"
+    channels = _channels()
+    _pipeline(channels, str(outfile), ("a",)).run()
+    with h5py.File(outfile) as data:
+        for name, feature in channels.items():
+            expected = np.stack(
+                [feature.run(*_reference(name, *sample)) for sample in _samples(("a",))]
+            )
+            assert np.isfinite(expected).all() and np.any(expected)
+            np.testing.assert_allclose(
+                data[name][:], expected, atol=2e-6, rtol=1e-5, err_msg=name
+            )
