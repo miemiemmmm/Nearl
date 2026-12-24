@@ -668,6 +668,7 @@ class Feature:
             or not isinstance(self.outkey, str)
             or "/" in self.outkey.lstrip("/")
             or handle is not self._hdf
+            or h5py.version.version_tuple[:2] < (3, 8)
         ):
             self._dataset = None
             utils._append_dataset(
@@ -675,7 +676,20 @@ class Feature:
             )
             return
         dataset = self._dataset
-        if not dataset or dataset.name != "/" + self.outkey.lstrip("/"):
+        # A link deleted through a root alias can leave dataset.name unchanged.
+        # Compare object identity without constructing another Dataset wrapper.
+        if dataset:
+            try:
+                current = h5py.h5o.open(handle.id, self.outkey.encode("utf-8"))
+            except KeyError:
+                dataset = None
+            else:
+                try:
+                    if current != dataset.id:
+                        dataset = None
+                finally:
+                    current.close()
+        else:
             dataset = None
         # Grid rows overwrite whole chunks. Keep metadata open without
         # retaining an HDF5 raw chunk cache per channel (0 selects defaults).
