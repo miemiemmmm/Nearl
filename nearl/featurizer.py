@@ -15,6 +15,7 @@ from .pipeline import (
     PipelineCancelled,
     PrefetchBuffer,
 )
+from .profiling import annotate, nvtx_range
 
 __all__ = [
     "Featurizer",
@@ -90,6 +91,7 @@ def wrapper_runner(func, args):
     return func(*args)
 
 
+@annotate("Featurizer.run_tasks", category="compute")
 def _run_prepared_tasks(featurizer, tasks, feature_map):
     """Prepare one input ahead while the previous CUDA action is in flight."""
     from .features import DensityFlow, Feature, MarchingObservers
@@ -108,7 +110,8 @@ def _run_prepared_tasks(featurizer, tasks, feature_map):
             if pending is not None and not async_feature:
                 collect, pending = pending, None
                 results.append(collect())
-            queried = feature.query(*query_args)
+            with nvtx_range("query", category="query"):
+                queried = feature.query(*query_args)
             if pending is not None:
                 collect, pending = pending, None
                 results.append(collect())
@@ -542,6 +545,7 @@ class Featurizer:
         """
         return self._parse_focus(self)
 
+    @annotate("Featurizer.parse_focus", category="focus")
     def _parse_focus(self, worker):
         """
         Parse the focal points for each frame-slice of the worker's active
@@ -620,6 +624,7 @@ class Featurizer:
         """
         return features.Feature.gpu_busy_seconds
 
+    @annotate("Featurizer.run", category="io")
     def run(self):
         """
         Run the featurization for each iteration over trajectory, frame-slice, focal-point, and feature.
@@ -718,27 +723,33 @@ class Featurizer:
                     # Single item: one ``(feature, queried)`` GPU task.
                     feature, queried = item
                     # Launch the GPU kernel on the main process
-                    result = feature.run(*queried)
+                    with nvtx_range("feature.run", category="compute"):
+                        result = feature.run(*queried)
                     # Hand the result to the background writer (async HDF5 dump)
                     writer.submit(feature, result)
                 else:
                     # Sample bundle: one GPU task per feature, in feature order;
                     # keeps output datasets row-aligned across producers.
                     for feature, queried in item:
-                        result = feature.run(*queried)
+                        with nvtx_range("feature.run", category="compute"):
+                            result = feature.run(*queried)
                         writer.submit(feature, result)
         finally:
             # Cancel first: a producer parked in put() on a full buffer would
             # hang the join below.
             buffer.cancel()
-            for producer in producers:
-                producer.join()
-            if coordinator is not None:
-                coordinator.join()
-            writer.close()
-            # Close any persistent HDF5 file handles held by the features
-            for feat in self.FEATURESPACE:
-                feat.close()
+            with nvtx_range("producers.join", category="wait"):
+                for producer in producers:
+                    producer.join()
+                if coordinator is not None:
+                    coordinator.join()
+            try:
+                with nvtx_range("writer.close", category="wait"):
+                    writer.close()
+            finally:
+                with nvtx_range("features.close", category="io"):
+                    for feat in self.FEATURESPACE:
+                        feat.close()
 
         log(f"{self.classname}: All trajectories and tasks are finished. \n")
 
@@ -822,6 +833,7 @@ class Featurizer:
             producer.join()
         buffer.close()
 
+    @annotate("Featurizer.produce", category="io")
     def _produce_tasks(self, buffer):
         """
         Background CPU producer (single-producer schedule): run all CPU
@@ -844,7 +856,8 @@ class Featurizer:
         try:
             for tid in range(self.TRAJECTORYNUMBER):
                 # Attach the trajectory and compute its frame slices
-                self.traj = self.TRAJLOADER[tid]
+                with nvtx_range("trajectory.load", category="io"):
+                    self.traj = self.TRAJLOADER[tid]
                 msg = f"Processing the trajectory {tid + 1} ({self.traj.identity}) with {self.SLICENUMBER} frame slices"
                 log(f"{self.classname}: {msg:=^80}")
                 st = time.perf_counter()
@@ -868,7 +881,8 @@ class Featurizer:
                         log(
                             f"{self.classname}: Caching the weights of feature {feat.classname} for the trajectory {tid + 1}"
                         )
-                    feat.cache(self.traj)
+                    with nvtx_range("feature.cache", category="cache"):
+                        feat.cache(self.traj)
 
                 task_count = 0
                 # Enqueue the tasks for each frame slice
@@ -881,18 +895,20 @@ class Featurizer:
                             focal_point = self.FOCALPOINTS[bid, pid]
                             # Crop the trajectory and send the coordinates/trajectory to the featurizer
                             for fidx in range(self.FEATURENUMBER):
-                                queried = self.FEATURESPACE[fidx].query(
-                                    self.top, frames, focal_point
-                                )
+                                with nvtx_range("query", category="query"):
+                                    queried = self.FEATURESPACE[fidx].query(
+                                        self.top, frames, focal_point
+                                    )
                                 buffer.put((self.FEATURESPACE[fidx], queried))
                                 task_count += 1
                     else:
                         # No focal points: focal-point-independent features
                         for fidx in range(self.FEATURENUMBER):
                             # Explicitly transfer the topology and frames to get the queried coordinates for the featurizer
-                            queried = self.FEATURESPACE[fidx].query(
-                                self.top, frames, [0, 0, 0]
-                            )
+                            with nvtx_range("query", category="query"):
+                                queried = self.FEATURESPACE[fidx].query(
+                                    self.top, frames, [0, 0, 0]
+                                )
                             buffer.put((self.FEATURESPACE[fidx], queried))
                             task_count += 1
 
@@ -914,6 +930,7 @@ class Featurizer:
             # No coordinator here, so the producer closes the buffer itself.
             buffer.close()
 
+    @annotate("Featurizer.produce_worker", category="io")
     def _produce_worker(self, worker, buffer, traj_indices):
         """
         Background CPU producer (multi-producer schedule): run all CPU
@@ -939,7 +956,8 @@ class Featurizer:
             for tid in traj_indices:
                 tid = int(tid)
                 # Attach the trajectory and compute its frame slices
-                self._setup_worker_trajectory(worker, self.TRAJLOADER[tid])
+                with nvtx_range("trajectory.load", category="io"):
+                    self._setup_worker_trajectory(worker, self.TRAJLOADER[tid])
                 msg = f"Processing the trajectory {tid + 1} ({worker.traj.identity}) with {worker.SLICENUMBER} frame slices"
                 log(f"{self.classname}: {msg:=^80}")
                 st = time.perf_counter()
@@ -963,7 +981,8 @@ class Featurizer:
                         log(
                             f"{self.classname}: Caching the weights of feature {feat.classname} for the trajectory {tid + 1}"
                         )
-                    feat.cache(worker.traj)
+                    with nvtx_range("feature.cache", category="cache"):
+                        feat.cache(worker.traj)
 
                 task_count = 0
                 # Enqueue the tasks for each frame slice
@@ -978,9 +997,10 @@ class Featurizer:
                             # sample order across producers.
                             bundle = []
                             for fidx in range(self.FEATURENUMBER):
-                                queried = worker.features[fidx].query(
-                                    worker.traj.top, frames, focal_point
-                                )
+                                with nvtx_range("query", category="query"):
+                                    queried = worker.features[fidx].query(
+                                        worker.traj.top, frames, focal_point
+                                    )
                                 bundle.append((self.FEATURESPACE[fidx], queried))
                             buffer.put(bundle)
                             task_count += len(bundle)
@@ -989,9 +1009,10 @@ class Featurizer:
                         bundle = []
                         for fidx in range(self.FEATURENUMBER):
                             # Explicitly transfer the topology and frames to get the queried coordinates for the featurizer
-                            queried = worker.features[fidx].query(
-                                worker.traj.top, frames, [0, 0, 0]
-                            )
+                            with nvtx_range("query", category="query"):
+                                queried = worker.features[fidx].query(
+                                    worker.traj.top, frames, [0, 0, 0]
+                                )
                             bundle.append((self.FEATURESPACE[fidx], queried))
                         buffer.put(bundle)
                         task_count += len(bundle)
@@ -1013,6 +1034,7 @@ class Featurizer:
         # No buffer.close() here: the coordinator enqueues the sentinel after
         # joining every producer.
 
+    @annotate("writer.dump", category="dump")
     def _dump_result(self, feature, result):
         """
         Callback for the :class:`AsyncWriter`: dump a single result to HDF5.

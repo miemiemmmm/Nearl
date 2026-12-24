@@ -251,3 +251,15 @@ def test_partial_charge_reports_an_all_zero_topology(traj):
     """A PDB carries no charges; the failure has to be explicit, not silent zeros."""
     with pytest.raises(ValueError, match="charge"):
         cached(traj, "partial_charge")
+
+
+def test_partial_charge_preserves_signed_topology_values():
+    from types import SimpleNamespace
+
+    charges = np.array([-0.25, 0.125, 0.125])
+    atoms = [SimpleNamespace(resid=0, atomic_number=z) for z in (8, 1, 1)]
+    top = SimpleNamespace(n_atoms=3, atoms=atoms, charge=charges)
+    trajectory = SimpleNamespace(n_atoms=3, top=top)
+    np.testing.assert_array_equal(
+        cached(trajectory, "partial_charge"), charges.astype(np.float32), strict=True
+    )

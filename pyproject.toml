@@ -24,6 +24,9 @@ requires-python = ">=3.9"
 readme = "README.rst"
 license = {text = "MIT"}
 
+[project.optional-dependencies]
+profiling = ["nvtx"]
+
 [project.urls]
 Publication = "https://doi.org/10.1093/bioinformatics/btaf321"
 Repository = "https://github.com/miemiemmmm/Nearl"

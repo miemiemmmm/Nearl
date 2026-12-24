@@ -8,6 +8,7 @@ from rdkit import Chem
 from rdkit.Chem import AllChem, rdFMCS, rdMolTransforms
 
 from . import config, log
+from .profiling import annotate
 
 # TODO check this function
 # Default charge partially from Charmm36 forcefield
@@ -100,6 +101,7 @@ def _obmol_key(trajectory, frame_index):
     return (frame_index, topology.n_atoms, id(topology), digest)
 
 
+@annotate("cache.build_obmol", category="cache")
 def _build_obmol(trajectory, frame_index):
     coords = trajectory.xyz[frame_index]
     mol = ob.OBMol()
@@ -149,6 +151,7 @@ def traj_to_obmol(trajectory, frame_index=0):
 _LABEL_CACHE_ATTR = "_nearl_label_cache"
 
 
+@annotate("cache.label_atoms", category="cache")
 def _label_atoms(trajectory, method, frame_index=0):
     """
     Read one per-atom OpenBabel property; raise if the molecule came out short.
@@ -247,6 +250,7 @@ def DACbytraj(traj, frameidx, themask, **kwargs):
         return 0, 0
 
 
+@annotate("cache.charge", category="cache")
 def Chargebytraj(traj, frameidx, atomidx):
     """
     Count Hydrogen bond donors and acceptors by trajectory and selection

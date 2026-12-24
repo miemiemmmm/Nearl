@@ -17,6 +17,7 @@ from . import (  # local modules   # local static methods/objects
     utils,
 )
 from ._feature_types import SUPPORTED_AGGREGATION, SUPPORTED_OBSERVATION
+from .profiling import annotate, nvtx_range
 
 # chemtools pulls in rdkit and openbabel (~110 ms). Only the chemistry-label
 # features need it, so it is imported in the five cache() methods that do.
@@ -84,6 +85,7 @@ SUPPORTED_FEATURES = {
 }
 
 
+@annotate("query.crop", category="query")
 def crop(points, upperbound, padding, spacing, offset):
     """
     Crop the points to the box defined by the center and lengths.
@@ -410,6 +412,7 @@ class Feature:
                 "compression": "gzip",
             }
 
+    @annotate("cache.topology", category="cache")
     def cache(self, trajectory):
         """
         Cache the needed weights for each atom in the trajectory for further Feature.query() function
@@ -457,6 +460,7 @@ class Feature:
                 f"{self}: Selected {np.count_nonzero(self.selected)} atoms based on the selection string"
             )
 
+    @annotate("Feature.query", category="query")
     def query(self, topology, frame_coords, focal_point):
         """
         Base function to query the coordinates within the the bounding box near the focal point and translate the coordinates to the center of the box
@@ -510,21 +514,25 @@ class Feature:
 
             # Get the boolean array of residues within the bounding box
             if self.byres:
-                res_inbox = np.unique(self.resids[mask])
-                final_mask = np.isin(self.resids, res_inbox)
+                with nvtx_range("query.byres", category="query"):
+                    res_inbox = np.unique(self.resids[mask])
+                    final_mask = np.isin(self.resids, res_inbox)
             else:
                 final_mask = mask
             # Apply the selected atoms
             if self.selection is not None:
-                final_mask = final_mask * self.selected
-            final_coords = commands.host_actions.gather_translate(
-                frame_coords, final_mask, offset
-            )
+                with nvtx_range("query.selection", category="query"):
+                    final_mask = final_mask * self.selected
+            with nvtx_range("query.gather", category="query"):
+                final_coords = commands.host_actions.gather_translate(
+                    frame_coords, final_mask, offset
+                )
             logger.debug(
                 f"Returned {np.count_nonzero(final_mask)}; Selected {np.count_nonzero(self.selected)}; Total {len(final_mask)}. "
             )
             return final_mask, final_coords
 
+    @annotate("dispatch.grid", category="gpu")
     def _dispatch_grid(self, command, coords, weights, *parameters):
         """Queue into the shared context; retain the pinned result until collection."""
         dims = tuple(self.dims)
@@ -540,7 +548,8 @@ class Feature:
         )
 
         def collect():
-            result = pending.result()
+            with nvtx_range("collect.result", category="gpu"):
+                result = pending.result()
             if Feature.gpu_busy_capture:
                 # pending.result() syncs the stream; elapsed time is the busy window.
                 Feature.gpu_busy_seconds += time.perf_counter() - t_launch
@@ -1280,6 +1289,7 @@ class Hydrophobicity(Feature):
 ###############################################################################
 # Label-Tyep Features
 ###############################################################################
+@annotate("cache.properties", category="cache")
 def cache_properties(trajectory, property_type, **kwargs):
     """
     Cache the required atomic properties for the trajectory (called in the :func:`nearl.features.DynamicFeature.cache`).
@@ -1391,7 +1401,7 @@ def cache_properties(trajectory, property_type, **kwargs):
         # Partial charge
         tmp_feat = PartialCharge()
         tmp_feat.cache(trajectory)
-        cached_arr = tmp_feat.charge_values
+        cached_arr = tmp_feat.cached_array
 
     elif property_type == 16:
         # Manual uniformed weight
@@ -1559,6 +1569,7 @@ class DynamicFeature(Feature):
             trajectory, self.weight_type, **self.feature_args
         )
 
+    @annotate("DynamicFeature.query", category="query")
     def query(self, topology, frame_coords, focal_point):
         """
         Query the coordinates and weights and feed for the following self.run function
@@ -1603,22 +1614,27 @@ class DynamicFeature(Feature):
             ).reshape(n_frames, n_atoms)
 
             if self.selection is not None:
-                mask = mask & self.selected
+                with nvtx_range("query.selection", category="query"):
+                    mask = mask & self.selected
 
             if self.byres:
-                resids = self.resids
-                for f in range(n_frames):
-                    res_inbox = np.unique(resids[mask[f]])
-                    mask[f] = np.isin(resids, res_inbox)
+                with nvtx_range("query.byres", category="query"):
+                    resids = self.resids
+                    for f in range(n_frames):
+                        res_inbox = np.unique(resids[mask[f]])
+                        mask[f] = np.isin(resids, res_inbox)
 
-        coords, weights, raw_counts, max_atom_nr = commands.host_actions.batched_gather(
-            frame_coords,
-            mask,
-            offset,
-            self.cached_array,
-            self.MAX_ALLOWED_ATOMS,
-            self.DEFAULT_COORD,
-        )
+        with nvtx_range("query.batched_gather", category="query"):
+            coords, weights, raw_counts, max_atom_nr = (
+                commands.host_actions.batched_gather(
+                    frame_coords,
+                    mask,
+                    offset,
+                    self.cached_array,
+                    self.MAX_ALLOWED_ATOMS,
+                    self.DEFAULT_COORD,
+                )
+            )
 
         if np.any(raw_counts > self.MAX_ALLOWED_ATOMS):
             logger.warning(

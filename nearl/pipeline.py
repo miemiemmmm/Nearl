@@ -31,6 +31,8 @@ Both primitives are deliberately small, dependency-free and unit-testable.
 import queue
 import threading
 
+from .profiling import annotate
+
 __all__ = ["PrefetchBuffer", "AsyncWriter", "PipelineCancelled"]
 
 
@@ -75,6 +77,7 @@ class PrefetchBuffer:
         self._queue = queue.Queue(maxsize=capacity)
         self._cancelled = threading.Event()
 
+    @annotate("producer.put", category="wait")
     def put(self, item, poll=0.05):
         """
         Deposit an item onto the buffer, blocking if the buffer is full.
@@ -122,6 +125,7 @@ class PrefetchBuffer:
     def cancelled(self):
         return self._cancelled.is_set()
 
+    @annotate("consumer.get", category="wait")
     def get(self):
         """
         Remove and return the next item from the buffer, blocking until one is
@@ -190,6 +194,7 @@ class AsyncWriter:
         )
         self._thread.start()
 
+    @annotate("writer.submit", category="wait")
     def submit(self, *item):
         """
         Queue an item for asynchronous processing, blocking if the queue is full.

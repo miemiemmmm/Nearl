@@ -3,6 +3,7 @@ import os
 import numpy as np
 
 from . import log, utils
+from .profiling import annotate
 
 
 class _MissingExtension:
@@ -71,6 +72,7 @@ __all__ = [
 ]
 
 
+@annotate("cuda.frame_voxelize", category="gpu")
 def frame_voxelize(coords, weights, grid_dims, spacing, cutoff, sigma):
     """
     Voxelize a single frame on a grid with axes (x, y, z).
@@ -123,6 +125,7 @@ def frame_voxelize(coords, weights, grid_dims, spacing, cutoff, sigma):
     return ret_arr.reshape(grid_dims)
 
 
+@annotate("cuda.frame_observation", category="gpu")
 def frame_observation(coords, weights, grid_dims, spacing, cutoff, type_obs):
     """
     Perform marching observer on a single frame.
@@ -162,6 +165,7 @@ def frame_observation(coords, weights, grid_dims, spacing, cutoff, type_obs):
     return ret_arr.reshape(grid_dims)
 
 
+@annotate("cuda.marching_observer", category="gpu")
 def marching_observer(coords, weights, grid_dims, spacing, cutoff, type_obs, type_agg):
     """
     Marching observers algorithm to create a grid from a slice of frames. The number of atoms in each frame should be the same.
@@ -200,6 +204,7 @@ def marching_observer(coords, weights, grid_dims, spacing, cutoff, type_obs, typ
     return ret_arr.reshape(grid_dims)
 
 
+@annotate("cuda.density_flow", category="gpu")
 def density_flow(traj, weights, grid_dims, spacing, cutoff, sigma, type_agg):
     """
     Voxelize a trajectory using the density flow method
@@ -325,6 +330,7 @@ def _grid_dims(grid_dims):
     return dims
 
 
+@annotate("cuda.frame_voxelize_dlpack", category="gpu")
 def frame_voxelize_dlpack(coords, weights, grid_dims, spacing, cutoff, sigma, out=None):
     """
     Voxelize a single frame straight into CUDA memory, skipping the
@@ -367,6 +373,7 @@ def frame_voxelize_dlpack(coords, weights, grid_dims, spacing, cutoff, sigma, ou
     return out if out is not None else result
 
 
+@annotate("cuda.frame_observation_dlpack", category="gpu")
 def frame_observation_dlpack(
     coords, weights, grid_dims, spacing, cutoff, type_obs, out=None
 ):
@@ -390,6 +397,7 @@ def frame_observation_dlpack(
     return out if out is not None else result
 
 
+@annotate("cuda.marching_observer_dlpack", category="gpu")
 def marching_observer_dlpack(
     coords, weights, grid_dims, spacing, cutoff, type_obs, type_agg, out=None
 ):
@@ -414,6 +422,7 @@ def marching_observer_dlpack(
     return out if out is not None else result
 
 
+@annotate("cuda.density_flow_dlpack", category="gpu")
 def density_flow_dlpack(
     traj, weights, grid_dims, spacing, cutoff, sigma, type_agg, out=None
 ):
