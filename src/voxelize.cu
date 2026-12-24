@@ -1,6 +1,7 @@
 // Created by: Yang Zhang
 // Description: The CUDA implementation of the property density flow algorithm
 
+#include <algorithm>
 #include <iostream>
 
 #include "constants.h"
@@ -23,9 +24,9 @@ __global__ void coordi_interp_global(const float *coord, float *interpolated, in
     return;
 
   // Compute the grid coordinate from the grid index
-  float grid_coord[3] = {static_cast<float>(task_index / (dims.x * dims.y)) * spacing,
-                         static_cast<float>((task_index / dims.x) % dims.y) * spacing,
-                         static_cast<float>(task_index % dims.x) * spacing};
+  float grid_coord[3] = {static_cast<float>(task_index / (dims.y * dims.z)) * spacing,
+                         static_cast<float>((task_index / dims.z) % dims.y) * spacing,
+                         static_cast<float>(task_index % dims.z) * spacing};
   float dist_square = 0.0f;
   for (int i = 0; i < 3; ++i) {
     dist_square += (coord[i] - grid_coord[i]) * (coord[i] - grid_coord[i]);
@@ -47,8 +48,7 @@ __global__ void coordi_interp_global(const float *coord, float *interpolated, in
  * blockIdx.y the frame). Threads first sum the unweighted Gaussian density
  * over a cutoff-bounded sub-grid (shared-memory reduction), then scatter the
  * atom's weighted, normalized contribution into the full output grid via
- * atomicAdd. The normalization guarantees that the integral over the grid for
- * each atom equals the atom's weight.
+ * atomicAdd. Normalization includes the padding, so only interior atoms deposit their full weight.
  *
  * Both passes visit only the axis-aligned integer bounding box of the atom's
  * cutoff ball rather than striding the whole grid, and keep the `dist_sq <
@@ -101,17 +101,13 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
   int x, y, z;
   float grid_x, grid_y, grid_z, dist_sq;
 
-  // Normalizer pass, over the buffered grid: axis i runs over
-  // [-buff_dim, buff_dims[i] - buff_dim). NOTE the axis-to-extent pairing below
-  // (coord[0] with buff_dims[2], coord[2] with buff_dims[0]) mirrors the index
-  // decoding this kernel has always used; it only matters for non-cubic grids,
-  // which Nearl does not produce today.
+  // The buffered lattice and C-contiguous output share axis order (x, y, z).
   const int nlo_x = max(ball_lo[0], -buff_dim);
-  const int nhi_x = min(ball_hi[0], buff_dims[2] - buff_dim - 1);
+  const int nhi_x = min(ball_hi[0], buff_dims[0] - buff_dim - 1);
   const int nlo_y = max(ball_lo[1], -buff_dim);
   const int nhi_y = min(ball_hi[1], buff_dims[1] - buff_dim - 1);
   const int nlo_z = max(ball_lo[2], -buff_dim);
-  const int nhi_z = min(ball_hi[2], buff_dims[0] - buff_dim - 1);
+  const int nhi_z = min(ball_hi[2], buff_dims[2] - buff_dim - 1);
 
   const int n_nx = nhi_x - nlo_x + 1;
   const int n_ny = nhi_y - nlo_y + 1;
@@ -150,14 +146,12 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
   const float inv_sum = weight / total_sum;
 
   // Scatter pass, over the output grid only: the ball clipped to [0, dims).
-  // gid = x * dims[0] * dims[1] + y * dims[0] + z inverts the decoding the
-  // kernel used before, so a point keeps the array slot it always had.
   const int slo_x = max(ball_lo[0], 0);
-  const int shi_x = min(ball_hi[0], dims.z - 1);
+  const int shi_x = min(ball_hi[0], dims.x - 1);
   const int slo_y = max(ball_lo[1], 0);
   const int shi_y = min(ball_hi[1], dims.y - 1);
   const int slo_z = max(ball_lo[2], 0);
-  const int shi_z = min(ball_hi[2], dims.x - 1);
+  const int shi_z = min(ball_hi[2], dims.z - 1);
 
   const int s_nx = shi_x - slo_x + 1;
   const int s_ny = shi_y - slo_y + 1;
@@ -177,7 +171,7 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
               (coord[1] - grid_y) * (coord[1] - grid_y) + (coord[2] - grid_z) * (coord[2] - grid_z);
 
     if (dist_sq < cutoff_sq) {
-      const int gid = x * dims.x * dims.y + y * dims.x + z;
+      const int gid = (x * dims.y + y) * dims.z + z;
       atomicAdd(frame_output + gid, gaussian_map_device(sqrt(dist_sq), 0.0f, sigma) * inv_sum);
     }
   }
@@ -189,75 +183,49 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
  *
  * For each atom, loops over grid points within cutoff, accumulates the Gaussian
  * density, normalises by the total density, and writes the weighted density into
- * the output grid. Used for validation and when the CUDA extension is not built.
+ * the output grid. Used for validation in the compiled extension.
  */
 void voxelize_host_cpu(float *interpolated, const float *coord, const float *weight,
                        const int *dims, const float spacing, const int atom_nr, const float cutoff,
                        const float sigma) {
-  unsigned int gridpoint_nr = dims[0] * dims[1] * dims[2];
-
-  int ai = 0, aj = 0, ak = 0, gix = -1;
-  int damax = ceil(cutoff / spacing);
-
-  float dvec[3], grid_spac[3], grid_llim[3] = {0.0f, 0.0f, 0.0f};
-  float c2 = cutoff * cutoff, d2 = 0.0, netw = 0.0;
-
-  for (int dd = 0; dd < 3; dd++) {
-    grid_spac[dd] = spacing;
-  } // ??????????????????
-
-  for (int atm_idx = 0; atm_idx < atom_nr; ++atm_idx) {
-    // Copy the coordinates of the atom to the GPU and do interpolation on this atom
-    int offset = atm_idx * 3;
-
-    // Skip the padded coordinates (all coordinates are DEFAULT_COORD_PLACEHOLDER) and zero weights
-    if (coord[offset] == DEFAULT_COORD_PLACEHOLDER &&
-        coord[offset + 1] == DEFAULT_COORD_PLACEHOLDER &&
-        coord[offset + 2] == DEFAULT_COORD_PLACEHOLDER) {
+  const int padding = static_cast<int>((cutoff + spacing) / spacing);
+  const float cutoff_sq = cutoff * cutoff;
+  for (int atom = 0; atom < atom_nr; ++atom) {
+    const float *c = coord + 3 * atom;
+    if (weight[atom] == 0 ||
+        (c[0] == DEFAULT_COORD_PLACEHOLDER && c[1] == DEFAULT_COORD_PLACEHOLDER &&
+         c[2] == DEFAULT_COORD_PLACEHOLDER))
       continue;
-    }
 
-    if (weight[atm_idx] == 0.0f) {
-      // Skip the voxelization if the weight is 0
-      continue;
+    // Normalize on the padded lattice, then scatter only inside the output.
+    int lo[3], hi[3];
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = std::max(-padding, static_cast<int>(ceilf((c[a] - cutoff) / spacing)));
+      hi[a] = std::min(dims[a] + padding - 1, static_cast<int>(floorf((c[a] + cutoff) / spacing)));
     }
-
-    ai = floor((coord[offset]) / grid_spac[0]);
-    aj = floor((coord[offset + 1]) / grid_spac[1]);
-    ak = floor((coord[offset + 2]) / grid_spac[2]);
-    netw = 0.0;
-    for (int ii = ai - damax; ii <= ai + damax; ii++) {
-      dvec[0] = coord[offset] - (grid_llim[0] + (ii + 0.5) * grid_spac[0]);
-      for (int jj = aj - damax; jj <= aj + damax; jj++) {
-        dvec[1] = coord[offset + 1] - (grid_llim[1] + (jj + 0.5) * grid_spac[1]);
-        for (int kk = ak - damax; kk <= ak + damax; kk++) {
-          dvec[2] = coord[offset + 2] - (grid_llim[2] + (kk + 0.5) * grid_spac[2]);
-          d2 = dvec[0] * dvec[0] + dvec[1] * dvec[1] + dvec[2] * dvec[2];
-          if (d2 > c2) {
-            continue;
-          }
-          netw += gaussian_map(std::sqrt(d2), 0.0, sigma);
+    float total = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+      if (pass == 1) {
+        if (total == 0)
+          break;
+        for (int a = 0; a < 3; ++a) {
+          lo[a] = std::max(lo[a], 0);
+          hi[a] = std::min(hi[a], dims[a] - 1);
         }
       }
-    }
-    netw = 1.0 / netw;
-    for (int ii = ai - damax; ii <= ai + damax; ii++) {
-      dvec[0] = coord[offset] - (grid_llim[0] + (ii + 0.5) * grid_spac[0]);
-      for (int jj = aj - damax; jj <= aj + damax; jj++) {
-        dvec[1] = coord[offset + 1] - (grid_llim[1] + (jj + 0.5) * grid_spac[1]);
-        for (int kk = ak - damax; kk <= ak + damax; kk++) {
-          gix = ii * dims[0] * dims[1] + jj * dims[0] + kk;
-          if ((gix < 0) || (gix >= gridpoint_nr)) {
-            continue;
+      for (int x = lo[0]; x <= hi[0]; ++x)
+        for (int y = lo[1]; y <= hi[1]; ++y)
+          for (int z = lo[2]; z <= hi[2]; ++z) {
+            const float dx = c[0] - x * spacing, dy = c[1] - y * spacing, dz = c[2] - z * spacing;
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= cutoff_sq)
+              continue;
+            const float value = gaussian_map(std::sqrt(d2), 0.0, sigma);
+            if (pass == 0)
+              total += value;
+            else
+              interpolated[(x * dims[1] + y) * dims[2] + z] += weight[atom] * value / total;
           }
-          dvec[2] = coord[offset + 2] - (grid_llim[2] + (kk + 0.5) * grid_spac[2]);
-          d2 = dvec[0] * dvec[0] + dvec[1] * dvec[1] + dvec[2] * dvec[2];
-          if (d2 > c2) {
-            continue;
-          }
-          interpolated[gix] += netw * weight[atm_idx] * gaussian_map(std::sqrt(d2), 0.0, sigma);
-        }
-      }
     }
   }
 }
@@ -521,8 +489,9 @@ void voxelize_host_into(float *output, const float *coord, const float *weight, 
   int3 dims3 = make_int3(dims[0], dims[1], dims[2]);
   CUDA_CHECK(cudaMemsetAsync(output, 0.0f, gridpoint_nr * sizeof(float), stream));
 
-  frame_interp_global<<<atom_nr, BLOCK_SIZE, BLOCK_SIZE * sizeof(float), stream>>>(
-      coord_gpu, weight_gpu, output, dims3, spacing, cutoff, sigma, atom_nr);
+  if (atom_nr > 0)
+    frame_interp_global<<<atom_nr, BLOCK_SIZE, BLOCK_SIZE * sizeof(float), stream>>>(
+        coord_gpu, weight_gpu, output, dims3, spacing, cutoff, sigma, atom_nr);
   CUDA_CHECK_KERNEL();
 
   if (use_ctx) {
