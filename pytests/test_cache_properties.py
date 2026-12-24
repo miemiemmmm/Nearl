@@ -263,3 +263,82 @@ def test_partial_charge_preserves_signed_topology_values():
     np.testing.assert_array_equal(
         cached(trajectory, "partial_charge"), charges.astype(np.float32), strict=True
     )
+
+
+def test_dynamic_weights_reuse_topology(monkeypatch):
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow, Feature
+
+    class CountingTop:
+        reads = 0
+        n_atoms = 3
+
+        @property
+        def atoms(self):
+            self.reads += 1
+            return [
+                SimpleNamespace(atomic_number=z, resid=r)
+                for z, r in [(8, 0), (6, 0), (1, 1)]
+            ]
+
+    monkeypatch.setattr(Feature, "_topology_cache", {})
+    traj = SimpleNamespace(top=CountingTop())
+    for name in (
+        "mass",
+        "radius",
+        "hydrophobicity",
+        "atomic_number",
+        "residue_id",
+        "heavy_atom",
+    ):
+        feature = DensityFlow(weight_type=name)
+        feature.cache(traj)
+        independent = SimpleNamespace(top=CountingTop())
+        np.testing.assert_array_equal(
+            feature.cached_array, cached(independent, name), strict=True
+        )
+    assert traj.top.reads == 1
+
+
+def test_recycled_topology_id_cannot_restore_wrong_elements(monkeypatch):
+    from types import SimpleNamespace
+
+    from nearl import features
+
+    monkeypatch.setattr(features.Feature, "_topology_cache", {})
+    monkeypatch.setattr(features, "id", lambda top: 42, raising=False)
+    feature = features.DensityFlow(weight_type="atomic_number")
+    for number in [1, 8]:
+        top = SimpleNamespace(
+            n_atoms=1, atoms=[SimpleNamespace(atomic_number=number, resid=number)]
+        )
+        feature.cache(SimpleNamespace(top=top))
+        np.testing.assert_array_equal(feature.resids, [number])
+        np.testing.assert_array_equal(feature.cached_array, [number])
+
+
+@pytest.mark.parametrize("number", [-1, 2, 200])
+def test_missing_radius_still_raises_key_error(number):
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow
+
+    top = SimpleNamespace(
+        n_atoms=1, atoms=[SimpleNamespace(atomic_number=number, resid=0)]
+    )
+    with pytest.raises(KeyError) as err:
+        DensityFlow(weight_type="radius").cache(SimpleNamespace(top=top))
+    assert err.value.args == (number,)
+
+
+@pytest.mark.parametrize("name", sorted(SUPPORTED_FEATURES.keys() - {"partial_charge"}))
+def test_dynamic_weights_match_direct_properties(traj, name):
+    from nearl.features import DensityFlow
+
+    kwargs = {"element_type": 6} if name == "atom_type" else {}
+    feature = DensityFlow(weight_type=name, **kwargs)
+    feature.cache(traj)
+    np.testing.assert_array_equal(
+        feature.cached_array, cached(traj, name, **kwargs), strict=True
+    )
