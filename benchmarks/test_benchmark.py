@@ -35,7 +35,9 @@ def test_benchmark_marching_observer(benchmark):
     tmp_traj = np.random.normal(size=(frame_nr, atom_nr, 3), loc=5, scale=2).astype(
         np.float32
     )
-    tmp_weights = np.full((100 * 10,), 16.0, dtype=np.float32)
+    tmp_weights = np.full(tmp_traj.shape[:2], 16.0, dtype=np.float32).ravel()
+    assert tmp_traj.shape == (frame_nr, atom_nr, 3)
+    assert tmp_weights.shape == (frame_nr * atom_nr,)
 
     def run_benchmark():
         ret = commands.marching_observer(
