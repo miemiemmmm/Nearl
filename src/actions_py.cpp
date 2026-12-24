@@ -20,6 +20,9 @@
 // a single consumer thread launches every kernel. A second consumer would need
 // its own context.
 
+#include <climits>
+#include <cmath>
+#include <vector>
 #include <iostream>
 #include <memory>
 #include <algorithm>
@@ -43,6 +46,58 @@ namespace py = pybind11;
 namespace {
 using FloatInput = py::array_t<float, py::array::c_style | py::array::forcecast>;
 using IntInput = py::array_t<int, py::array::c_style | py::array::forcecast>;
+
+// Validate before indexing a shape, allocating output or releasing the GIL.
+// DynamicFeature passes flattened weights, while direct callers may use (F, N).
+const int *check_grid(const py::buffer_info &coords, const py::buffer_info &weights,
+                      const py::buffer_info &grid, bool trajectory, float spacing, float cutoff) {
+  if (grid.ndim != 1 || grid.size != 3)
+    throw py::value_error("grid_dims must have shape (3,)");
+  const auto *dims = static_cast<const int *>(grid.ptr);
+  int count = 1;
+  for (int i = 0; i < 3; ++i) {
+    if (dims[i] <= 0 || count > INT_MAX / dims[i])
+      throw py::value_error("grid dimensions must be positive and fit the grid index range");
+    count *= dims[i];
+  }
+  if (!std::isfinite(spacing) || spacing <= 0 || !std::isfinite(cutoff) || cutoff <= 0)
+    throw py::value_error("spacing and cutoff must be finite and positive");
+  if (coords.ndim != (trajectory ? 3 : 2) || coords.shape.back() != 3)
+    throw py::value_error(trajectory ? "Expected coordinates (frames, atoms, 3)"
+                                     : "Expected coordinates (atoms, 3)");
+  const auto frames = trajectory ? coords.shape[0] : 1;
+  const auto atoms = coords.shape[trajectory ? 1 : 0];
+  if (frames < 1 || frames > MAX_FRAME_NUMBER)
+    throw py::value_error("The number of frames " + std::to_string(frames) +
+                          " is zero or exceeds the maximum of " + std::to_string(MAX_FRAME_NUMBER));
+  if (count > INT_MAX / frames)
+    throw py::value_error("Trajectory grid exceeds the supported index range");
+  if (coords.size > INT_MAX)
+    throw py::value_error("Coordinate array exceeds the supported index range");
+  const bool flat = weights.ndim == 1 && weights.size == frames * atoms;
+  const bool matrix =
+      trajectory && weights.ndim == 2 && weights.shape[0] == frames && weights.shape[1] == atoms;
+  if (!flat && !matrix)
+    throw py::value_error("Expected one weight per atom per frame");
+  return dims;
+}
+
+void check_sigma(float sigma) {
+  if (!std::isfinite(sigma) || sigma <= 0)
+    throw py::value_error("sigma must be finite and positive");
+}
+
+py::array_t<float> reference_voxelize(FloatInput coords, FloatInput weights, IntInput grid,
+                                      float spacing, float cutoff, float sigma) {
+  check_sigma(sigma);
+  const int *dims =
+      check_grid(coords.request(), weights.request(), grid.request(), false, spacing, cutoff);
+  py::array_t<float> ret({dims[0], dims[1], dims[2]});
+  std::fill_n(ret.mutable_data(), ret.size(), 0.0f);
+  voxelize_host_cpu(ret.mutable_data(), coords.data(), weights.data(), dims, spacing,
+                    coords.shape(0), cutoff, sigma);
+  return ret;
+}
 
 // The context owns one reusable pinned output buffer; collection copies it into NumPy memory.
 class CommandExecution {
@@ -151,27 +206,21 @@ CommandExecution do_voxelize(FloatInput arr_coords, FloatInput arr_weights, IntI
   py::buffer_info buf_weights = arr_weights.request();
   py::buffer_info buf_dims = grid_dims.request();
 
-  if (buf_coords.shape[0] != buf_weights.shape[0]) {
-    std::cerr << "Input arrays must have the same length" << std::endl;
-    return CommandExecution(0);
-  }
+  check_sigma(sigma);
+  const int *dims = check_grid(buf_coords, buf_weights, buf_dims, false, spacing, cutoff);
+  const int atom_nr = buf_coords.shape[0];
+  const int gridpoint_nr = dims[0] * dims[1] * dims[2];
 
-  // Convert the input arrays to float
-  int *dims = static_cast<int *>(buf_dims.ptr);
-  unsigned int grid_point_nr = dims[0] * dims[1] * dims[2];
-  int atom_nr = buf_coords.shape[0];
-
-  // NOTE: Directly pass from python to cuda host function
-  float *coords = static_cast<float *>(buf_coords.ptr);
-  float *weights = static_cast<float *>(buf_weights.ptr);
-
-  // No scaling of the coordinates and only translation is applied
-  if (auto_translate) {
-    translate_coord(coords, atom_nr, dims, spacing);
+  const float *coords = static_cast<const float *>(buf_coords.ptr);
+  std::vector<float> translated;
+  if (auto_translate && atom_nr) {
+    translated.assign(coords, coords + buf_coords.size);
+    translate_coord(translated.data(), atom_nr, dims, spacing);
+    coords = translated.data();
   }
 
   // Initialize the return array and launch the computation kernel
-  CommandExecution result(grid_point_nr);
+  CommandExecution result(gridpoint_nr);
   {
     py::gil_scoped_release release;
     voxelize_host(result.data(), coords, static_cast<float *>(buf_weights.ptr), dims, spacing,
@@ -209,16 +258,11 @@ CommandExecution do_marching_observers(FloatInput arr_coord, FloatInput arr_weig
   py::buffer_info buf_weights = arr_weights.request();
   py::buffer_info buf_dims = arr_dims.request();
 
-  // Get the shape of the input data and dimensions of the grid
-  const int *dims = static_cast<int *>(buf_dims.ptr);
-  const int gridpoint_nr = dims[0] * dims[1] * dims[2];
+  const int *dims = check_grid(buf_coord, buf_weights, buf_dims, true, spacing, cutoff);
   const int frame_nr = buf_coord.shape[0];
   const int atom_nr = buf_coord.shape[1];
+  const int gridpoint_nr = dims[0] * dims[1] * dims[2];
 
-  // Check the validity of the input data before launching the kernel
-  if (buf_coord.ndim != 3) {
-    throw py::value_error("Error: The input array must have 3 dimensions: (frame_nr, atom_nr, 3)");
-  }
   int supported_mode[OBSERVABLE_COUNT] = SUPPORTED_OBSERVABLES;
   for (int i = 0; i < OBSERVABLE_COUNT; i++) {
     if (type_obs == supported_mode[i]) {
@@ -234,13 +278,6 @@ CommandExecution do_marching_observers(FloatInput arr_coord, FloatInput arr_weig
     } else if (i == AGGREGATION_COUNT - 1) {
       throw py::value_error("The aggregation type is not supported");
     }
-  }
-
-  // TODO: Eliminate this constraint in the future
-  if (frame_nr > MAX_FRAME_NUMBER) {
-    throw py::value_error("The number of frames " + std::to_string(frame_nr) +
-                          " exceeds the maximum of " + std::to_string(MAX_FRAME_NUMBER) +
-                          " that a single launch can cover.");
   }
 
   // Current hard coded to 0, 0 for type_obs and type_agg
@@ -283,17 +320,11 @@ CommandExecution do_traj_voxelize(FloatInput arr_traj, FloatInput arr_weights, I
   py::buffer_info buf_weights = arr_weights.request();
   py::buffer_info buf_dims = grid_dims.request();
 
-  const int *dims = static_cast<int *>(buf_dims.ptr);
-  const int gridpoint_nr = dims[0] * dims[1] * dims[2];
+  check_sigma(sigma);
+  const int *dims = check_grid(buf_traj, buf_weights, buf_dims, true, spacing, cutoff);
   const int frame_nr = buf_traj.shape[0];
   const int atom_nr = buf_traj.shape[1];
-
-  // Check the validity of the input data before launching the kernel
-  if (frame_nr > MAX_FRAME_NUMBER) {
-    throw py::value_error("The number of frames " + std::to_string(frame_nr) +
-                          " exceeds the maximum of " + std::to_string(MAX_FRAME_NUMBER) +
-                          " that a single launch can cover.");
-  }
+  const int gridpoint_nr = dims[0] * dims[1] * dims[2];
 
   int supported_agg[AGGREGATION_COUNT] = SUPPORTED_AGGREGATIONS;
   for (int i = 0; i < AGGREGATION_COUNT; i++) {
@@ -352,16 +383,17 @@ CommandExecution do_frame_observation(FloatInput coord_arr, FloatInput weight_ar
   py::buffer_info buf_weights = weight_arr.request();
   py::buffer_info buf_dims = dims_arr.request();
 
-  const int *dims = static_cast<int *>(buf_dims.ptr);
-  const int gridpoint_nr = dims[0] * dims[1] * dims[2];
+  const int *dims = check_grid(buf_coords, buf_weights, buf_dims, false, spacing, cutoff);
   const int atom_nr = buf_coords.shape[0];
+  const int gridpoint_nr = dims[0] * dims[1] * dims[2];
+
   CommandExecution result(gridpoint_nr);
 
   {
     py::gil_scoped_release release;
     observe_frame_host(result.data(), static_cast<float *>(buf_coords.ptr),
-                       static_cast<float *>(buf_weights.ptr), static_cast<int *>(buf_dims.ptr),
-                       spacing, atom_nr, cutoff, type_obs);
+                       static_cast<float *>(buf_weights.ptr), dims, spacing, atom_nr, cutoff,
+                       type_obs);
   }
 
   return result;
@@ -447,15 +479,6 @@ private:
 };
 
 
-// A wrong length here would size the grid from whatever follows in memory and
-// the kernel would write past the destination.
-const int *checked_dims(const py::buffer_info &buf) {
-  if (buf.size != 3)
-    throw py::value_error("grid_dims must have exactly 3 entries, got " + std::to_string(buf.size));
-  return static_cast<const int *>(buf.ptr);
-}
-
-
 py::object do_voxelize_dlpack(FloatInput arr_coords, FloatInput arr_weights, IntInput grid_dims,
                               const float spacing, const float cutoff, const float sigma,
                               py::object out) {
@@ -463,12 +486,9 @@ py::object do_voxelize_dlpack(FloatInput arr_coords, FloatInput arr_weights, Int
   py::buffer_info buf_weights = arr_weights.request();
   py::buffer_info buf_dims = grid_dims.request();
 
-  if (buf_coords.shape[0] != buf_weights.shape[0]) {
-    throw py::value_error("Input arrays must have the same length");
-  }
-
-  const int *dims = checked_dims(buf_dims);
-  int atom_nr = buf_coords.shape[0];
+  check_sigma(sigma);
+  const int *dims = check_grid(buf_coords, buf_weights, buf_dims, false, spacing, cutoff);
+  const int atom_nr = buf_coords.shape[0];
 
   // Destroyed after the GIL is reacquired below: releasing an imported tensor
   // decrefs the producer's Python object.
@@ -490,19 +510,10 @@ py::object do_traj_voxelize_dlpack(FloatInput arr_traj, FloatInput arr_weights, 
   py::buffer_info buf_weights = arr_weights.request();
   py::buffer_info buf_dims = grid_dims.request();
 
-  if (buf_traj.ndim != 3) {
-    throw py::value_error("The trajectory must have 3 dimensions: (frame_nr, atom_nr, 3)");
-  }
-
-  const int *dims = checked_dims(buf_dims);
-  int frame_nr = buf_traj.shape[0];
-  int atom_nr = buf_traj.shape[1];
-
-  if (frame_nr > MAX_FRAME_NUMBER) {
-    throw py::value_error("The number of frames " + std::to_string(frame_nr) +
-                          " exceeds the maximum of " + std::to_string(MAX_FRAME_NUMBER) +
-                          " that a single launch can cover.");
-  }
+  check_sigma(sigma);
+  const int *dims = check_grid(buf_traj, buf_weights, buf_dims, true, spacing, cutoff);
+  const int frame_nr = buf_traj.shape[0];
+  const int atom_nr = buf_traj.shape[1];
 
   int supported_agg[AGGREGATION_COUNT] = SUPPORTED_AGGREGATIONS;
   for (int i = 0; i < AGGREGATION_COUNT; i++) {
@@ -531,11 +542,7 @@ py::object do_marching_observers_dlpack(FloatInput arr_coord, FloatInput arr_wei
   py::buffer_info buf_weights = arr_weights.request();
   py::buffer_info buf_dims = arr_dims.request();
 
-  if (buf_coord.ndim != 3) {
-    throw py::value_error("Error: The input array must have 3 dimensions: (frame_nr, atom_nr, 3)");
-  }
-
-  const int *dims = checked_dims(buf_dims);
+  const int *dims = check_grid(buf_coord, buf_weights, buf_dims, true, spacing, cutoff);
   const int frame_nr = buf_coord.shape[0];
   const int atom_nr = buf_coord.shape[1];
 
@@ -556,12 +563,6 @@ py::object do_marching_observers_dlpack(FloatInput arr_coord, FloatInput arr_wei
     }
   }
 
-  if (frame_nr > MAX_FRAME_NUMBER) {
-    throw py::value_error("The number of frames " + std::to_string(frame_nr) +
-                          " exceeds the maximum of " + std::to_string(MAX_FRAME_NUMBER) +
-                          " that a single launch can cover.");
-  }
-
   GridDestination dest(out, dims);
   {
     py::gil_scoped_release release;
@@ -580,12 +581,8 @@ py::object do_frame_observation_dlpack(FloatInput coord_arr, FloatInput weight_a
   py::buffer_info buf_weights = weight_arr.request();
   py::buffer_info buf_dims = dims_arr.request();
 
-  const int *dims = checked_dims(buf_dims);
+  const int *dims = check_grid(buf_coords, buf_weights, buf_dims, false, spacing, cutoff);
   const int atom_nr = buf_coords.shape[0];
-
-  if (buf_coords.shape[0] != buf_weights.shape[0]) {
-    throw py::value_error("Input arrays must have the same length");
-  }
 
   GridDestination dest(out, dims);
   {
@@ -600,6 +597,7 @@ py::object do_frame_observation_dlpack(FloatInput coord_arr, FloatInput weight_a
 
 PYBIND11_MODULE(all_actions, m) {
   py::class_<CommandExecution>(m, "_CommandExecution").def("result", &CommandExecution::result);
+  m.def("_reference_voxelize", &reference_voxelize);
   bind_action(m, "frame_voxelize", &do_voxelize, py::arg("coords"), py::arg("weights"),
               py::arg("grid_dims"), py::arg("spacing"), py::arg("cutoff"), py::arg("sigma"),
               py::arg("auto_translate"), "Voxelize a set of coordinates and weights");

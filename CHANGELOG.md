@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Align voxel and observer axes with NumPy (x, y, z) on non-cubic grids.
+  Regenerate non-cubic caches when upgrading. Cubic indexing is unchanged.
+- Match CPU voxel sampling, boundary clipping and strict cutoff to CUDA.
+- Center native auto-translation on the sampled lattice without modifying input coordinates.
+- Validate grid shapes, weights and kernel parameters before dispatch.
+
 ## 0.1.0 — 2026-09-04
 
 ### Added

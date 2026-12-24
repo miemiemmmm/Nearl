@@ -352,9 +352,9 @@ inline void translate_coord(float *coord, const int atom_nr, const int *dims,
   cog_coord[2] /= atom_nr;
 
   for (int i = 0; i < atom_nr; i++) {
-    coord[i * 3] = (coord[i * 3] - cog_coord[0]) + (dims[0] * spacing) / 2;
-    coord[i * 3 + 1] = (coord[i * 3 + 1] - cog_coord[1]) + (dims[1] * spacing) / 2;
-    coord[i * 3 + 2] = (coord[i * 3 + 2] - cog_coord[2]) + (dims[2] * spacing) / 2;
+    coord[i * 3] = (coord[i * 3] - cog_coord[0]) + ((dims[0] - 1) * spacing) / 2;
+    coord[i * 3 + 1] = (coord[i * 3 + 1] - cog_coord[1]) + ((dims[1] - 1) * spacing) / 2;
+    coord[i * 3 + 2] = (coord[i * 3 + 2] - cog_coord[2]) + ((dims[2] - 1) * spacing) / 2;
   }
 }
 

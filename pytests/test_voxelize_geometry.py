@@ -63,13 +63,12 @@ def oracle(coords, weights, dims, spacing, cutoff, sigma):
     """What the kernel is specified to compute, in float64.
 
     Grid point i sits at ``i * spacing``. Each atom is normalized over the
-    buffered grid and deposits only into ``[0, dims)``. The flat index is
-    ``x*dims[0]*dims[1] + y*dims[0] + z``, so axis x pairs with dims[2] and z
-    with dims[0] -- a transposition the kernel has always had.
+    buffered grid and deposits only into ``[0, dims)``. Use NumPy C order
+    with axes (x, y, z), matching the public grid shape.
     """
     dims = np.asarray(dims, dtype=int)
     buff = int((cutoff + spacing) / spacing)
-    extent = (dims[2], dims[1], dims[0])
+    extent = dims
     out = np.zeros(int(dims.prod()), dtype=np.float64)
 
     def gauss(d2):
@@ -100,7 +99,7 @@ def oracle(coords, weights, dims, spacing, cutoff, sigma):
             + (c[2] - gz * spacing) ** 2
         )
         inside = d2 < cutoff * cutoff
-        flat = (gx * dims[0] * dims[1] + gy * dims[0] + gz)[inside]
+        flat = np.flatnonzero(inside)
         np.add.at(out, flat, gauss(d2[inside]) * (w / total))
     return out
 
@@ -162,7 +161,7 @@ def test_the_parameter_space_matches_the_oracle(spacing, cutoff, sigma):
 @requires_extension
 @pytest.mark.parametrize("dims", [[8, 12, 16], [16, 8, 12], [12, 16, 8]])
 def test_non_cubic_grids_match_the_oracle(dims):
-    """The flat index pairs x with dims[2]; a symmetric grid would hide a swap."""
+    """A symmetric grid would hide a swap of the x and z extents."""
     rng = np.random.default_rng(9)
     coords = rng.random((6, 3)) * 4.0
     weights = rng.random(6) + 0.5
@@ -281,3 +280,73 @@ def test_an_atom_far_outside_writes_nothing():
     dims = [16, 16, 16]
     grid = voxelize([[500.0, 500.0, 500.0]], [1.0], dims, 0.5, 3.5, 1.5)
     assert np.count_nonzero(grid) == 0
+
+
+@requires_extension
+def test_cpu_reference_edges_and_strict_cutoff():
+    from nearl import all_actions
+
+    dims = [9, 6, 4]
+    coords = [[6, 2, 0], [1, -0.5, 2], [2, 4, 3], [0, 0, 0]]
+    weights = [3, -1, 0.5, 1]
+    expected = oracle(coords, weights, dims, 1, 2, 0.8)
+    actual = all_actions._reference_voxelize(coords, weights, dims, 1, 2, 0.8)
+    np.testing.assert_allclose(actual, expected.reshape(dims), rtol=RTOL, atol=1e-7)
+
+
+@requires_extension
+def test_absolute_xyz_index_across_grid_commands():
+    from nearl import all_actions as a
+
+    dims = (9, 6, 4)
+    xyz = np.array([[7, 3, 1]], dtype=np.float32)
+    w = np.array([2], dtype=np.float32)
+    expected = np.zeros(dims)
+    expected[7, 3, 1] = 2
+    for result in (
+        a.frame_voxelize(xyz, w, dims, 1, 0.75, 1, 0),
+        a.frame_observation(xyz, w, dims, 1, 0.75, 12),
+        a.density_flow(xyz[None], w[None], dims, 1, 0.75, 1, 1),
+        a.marching_observer(xyz[None], w, dims, 1, 0.75, 12, 1),
+    ):
+        np.testing.assert_allclose(result.reshape(dims), expected, rtol=RTOL)
+
+
+@requires_extension
+def test_auto_translate_is_centered_and_preserves_input():
+    from nearl import all_actions
+
+    coords = np.array([[13, 9, -5]], dtype=np.float32)
+    saved = coords.copy()
+    dims = (8, 8, 8)
+    grid = all_actions.frame_voxelize(coords, [1], dims, 1.5, 3, 1, 1).reshape(dims)
+    np.testing.assert_array_equal(coords, saved)
+    np.testing.assert_allclose(grid, np.rot90(grid, axes=(1, 2)), rtol=RTOL)
+    np.testing.assert_allclose(
+        grid, oracle([[5.25] * 3], [1], dims, 1.5, 3, 1).reshape(dims), rtol=RTOL
+    )
+
+
+@requires_extension
+@pytest.mark.parametrize("suffix", ["", "_dlpack"])
+def test_invalid_inputs_fail_before_dispatch(suffix):
+    from nearl import all_actions as a
+
+    frame = getattr(a, "frame_voxelize" + suffix)
+    extra = [] if suffix else [0]
+    for xyz, weights, dims in (
+        (1, [1], [3] * 3),
+        ([[1, 2]], [1], [3] * 3),
+        ([[1, 2, 3]], [[1]], [3] * 3),
+        ([[1, 2, 3]], [], [3] * 3),
+        ([[1, 2, 3]], [1], [3, 4]),
+        ([[1, 2, 3]], [1], [[3, 4, 5]]),
+        ([[1, 2, 3]], [1], [3, 0, 3]),
+        ([[1, 2, 3]], [1], [65536, 65536, 4]),
+    ):
+        with pytest.raises(ValueError):
+            frame(xyz, weights, dims, 1, 2, 1, *extra)
+    for name in ("density_flow", "marching_observer"):
+        call = getattr(a, name + suffix)
+        with pytest.raises(ValueError):
+            call(np.ones((2, 3, 3)), np.ones((3, 2)), [4] * 3, 1, 2, 1, 1)
