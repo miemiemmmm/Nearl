@@ -1427,7 +1427,7 @@ def cache_properties(trajectory, property_type, **kwargs):
         # Partial charge
         tmp_feat = PartialCharge()
         tmp_feat.cache(trajectory)
-        cached_arr = tmp_feat.charge_values
+        cached_arr = tmp_feat.cached_array
 
     elif property_type == 16:
         # Manual uniformed weight
