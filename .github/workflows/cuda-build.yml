@@ -60,7 +60,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y g++ python3-dev libxml2
-          pip install pybind11 setuptools wheel
+          pip install pybind11 setuptools wheel numpy pytest
 
       - uses: Jimver/cuda-toolkit@v0.2.36
         with:
@@ -71,3 +71,7 @@ jobs:
           pip install . --no-deps --no-build-isolation
           # cd out of the repo so the import resolves to the install, not src
           cd /tmp && python -c "from nearl import all_actions"
+
+      - name: Check installed type bindings without a GPU
+        working-directory: /tmp
+        run: python -m pytest -q "$GITHUB_WORKSPACE/pytests/test_feature_types.py"

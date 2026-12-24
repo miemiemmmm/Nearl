@@ -41,3 +41,20 @@ def test_hook_without_cutoff_currently_raises_type_error():
     feat = Mass(outkey="mass")
     with pytest.raises(TypeError):
         featurizer.register_feature(feat)
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_type_lookup_without_current_cuda_extension(stale):
+    """Config parsing must also work in CPU-only and older installations."""
+    import subprocess
+    import sys
+
+    code = """
+import sys
+import types
+sys.modules['nearl.all_actions'] = types.ModuleType('nearl.all_actions') if int(sys.argv[1]) else None
+from nearl.features import DensityFlow, MarchingObservers
+assert DensityFlow(agg='mean').agg == 1
+assert MarchingObservers(obs='density').obs == 13
+"""
+    subprocess.run([sys.executable, "-c", code, str(int(stale))], check=True)

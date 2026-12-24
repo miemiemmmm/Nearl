@@ -245,3 +245,17 @@ def test_only_the_populated_frame_contributes(populated):
     average = actions().density_flow(traj, flat_w, DIMS, SPACING, CUTOFF, SIGMA, 1)
     assert rel_diff(alone, largest) < RTOL
     assert rel_diff(alone / n_frames, average) < RTOL
+
+
+@requires_extension
+def test_enum_and_numpy_ids_match_integer_dispatch():
+    native = actions()
+    traj, weights = random_slice(3, 32, seed=16)
+    args = (traj, weights, DIMS, SPACING, CUTOFF)
+    expected = native.marching_observer(*args, 13, 1)
+    for obs, agg in (
+        (native.ObservableType.DENSITY, native.AggregationType.MEAN),
+        (np.int32(13), np.int64(1)),
+    ):
+        actual = native.marching_observer(*args, obs, agg)
+        np.testing.assert_array_equal(actual, expected)

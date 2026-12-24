@@ -2,12 +2,17 @@
 
 ## Unreleased
 
+### Added
+- Expose `ObservableType` and `AggregationType` in `nearl.all_actions` alongside integer IDs.
+
 ### Fixed
 - Align voxel and observer axes with NumPy (x, y, z) on non-cubic grids.
   Regenerate non-cubic caches when upgrading. Cubic indexing is unchanged.
 - Match CPU voxel sampling, boundary clipping and strict cutoff to CUDA.
 - Center native auto-translation on the sampled lattice without modifying input coordinates.
 - Validate grid shapes, weights and kernel parameters before dispatch.
+- Reject unsupported observable and aggregation IDs with `ValueError` before CUDA work
+  or access to a caller-provided DLPack output.
 
 ## 0.1.0 — 2026-09-04
 

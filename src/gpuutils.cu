@@ -243,21 +243,22 @@ __global__ void gridwise_aggregation_global(float *d_in, float *d_out, const int
 
   FrameSeries series{d_in + idx, gridpoint_nr};
 
-  if (type_agg == 1) {
+  const auto aggregation = static_cast<AggregationType>(type_agg);
+  if (aggregation == AggregationType::MEAN) {
     d_out[idx] = mean_device(series, frame_nr);
-  } else if (type_agg == 2) {
+  } else if (aggregation == AggregationType::STANDARD_DEVIATION) {
     d_out[idx] = standard_deviation_device(series, frame_nr);
-  } else if (type_agg == 3) {
+  } else if (aggregation == AggregationType::MEDIAN) {
     d_out[idx] = median_device(series, frame_nr);
-  } else if (type_agg == 4) {
+  } else if (aggregation == AggregationType::VARIANCE) {
     d_out[idx] = variance_device(series, frame_nr);
-  } else if (type_agg == 5) {
+  } else if (aggregation == AggregationType::MAX) {
     d_out[idx] = max_device(series, frame_nr);
-  } else if (type_agg == 6) {
+  } else if (aggregation == AggregationType::MIN) {
     d_out[idx] = min_device(series, frame_nr);
-  } else if (type_agg == 7) {
+  } else if (aggregation == AggregationType::INFORMATION_ENTROPY) {
     d_out[idx] = information_entropy_histogram_device(series, frame_nr);
-  } else if (type_agg == 8) {
+  } else if (aggregation == AggregationType::DRIFT) {
     d_out[idx] = slope_device(series, frame_nr);
   } else {
     // Should throw exception in the python-end
