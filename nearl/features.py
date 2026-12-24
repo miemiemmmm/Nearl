@@ -6,7 +6,6 @@ import time
 from typing import ClassVar
 
 import h5py
-import numba
 import numpy as np
 import pytraj as pt
 
@@ -17,7 +16,7 @@ from . import (  # local modules   # local static methods/objects
     log,
     utils,
 )
-from .profiling import annotate, pop_range, push_range
+from .profiling import annotate, nvtx_range
 
 # chemtools pulls in rdkit and openbabel (~110 ms). Only the chemistry-label
 # features need it, so it is imported in the five cache() methods that do.
@@ -26,6 +25,7 @@ from .profiling import annotate, pop_range, push_range
 # - Add description of each features in the docstring
 
 logger = logging.getLogger(__name__)
+
 
 __all__ = [
     # Base class
@@ -111,43 +111,7 @@ SUPPORTED_OBSERVATION = {
 }
 
 
-@numba.njit(cache=True)
-def _crop_kernel(points, lower, upper):
-    n = points.shape[0]
-    mask_inbox = np.empty(n, dtype=np.bool_)
-    for i in range(n):
-        x = points[i, 0]
-        y = points[i, 1]
-        z = points[i, 2]
-        mask_inbox[i] = (
-            (x > lower[0])
-            and (x < upper[0])
-            and (y > lower[1])
-            and (y < upper[1])
-            and (z > lower[2])
-            and (z < upper[2])
-        )
-    return mask_inbox
-
-
-@numba.njit(cache=True)
-def _gather_translate_kernel(points, mask, offset):
-    n = points.shape[0]
-    k = 0
-    for i in range(n):
-        if mask[i]:
-            k += 1
-    out = np.empty((k, 3), dtype=np.float32)
-    j = 0
-    for i in range(n):
-        if mask[i]:
-            out[j, 0] = points[i, 0] + offset[0]
-            out[j, 1] = points[i, 1] + offset[1]
-            out[j, 2] = points[i, 2] + offset[2]
-            j += 1
-    return out
-
-
+@annotate("query.crop", category="query")
 def crop(points, upperbound, padding, spacing, offset):
     """
     Crop the points to the box defined by the center and lengths.
@@ -175,12 +139,7 @@ def crop(points, upperbound, padding, spacing, offset):
     half_spacing = spacing / 2
     lower = np.asarray(-padding - half_spacing - offset, dtype=np.float32)
     upper = np.asarray(upperbound + padding - half_spacing - offset, dtype=np.float32)
-    # A jitted single pass over the atoms: each atom's x, y, z are read once,
-    # right next to each other in memory (points is (n_atoms, 3), row-major),
-    # instead of numpy's column-at-a-time processing which sweeps the whole
-    # array once per axis. Numba/LLVM compiles this for whatever CPU it
-    # actually runs on, rather than hardcoding a SIMD width here.
-    return _crop_kernel(points, lower, upper)
+    return commands.host_actions.crop_mask(points, lower, upper)
 
 
 class Feature:
@@ -235,6 +194,10 @@ class Feature:
     # These depend only on the topology, not on the per-feature selection, so they
     # can be computed once per trajectory and shared across all features.
     _topology_cache: ClassVar[dict] = {}
+
+    # Accumulated GPU busy time (dispatch-to-collection window), shared across all features.
+    gpu_busy_seconds = 0.0
+    gpu_busy_capture = True
 
     def __init__(
         self,
@@ -475,7 +438,7 @@ class Feature:
                 "compression": "gzip",
             }
 
-    @annotate("Feature.cache", category="cache")
+    @annotate("cache.topology", category="cache")
     def cache(self, trajectory):
         """
         Cache the needed weights for each atom in the trajectory for further Feature.query() function
@@ -554,12 +517,10 @@ class Feature:
 
         if (len(self.resids) != topology.n_atoms) or self.force_recache:
             logger.info(f"{self}: Dealing with inhomogeneous topology")
-            push_range("query.recache", category="cache")
             if len(frame_coords.shape) == 2:
                 self.cache(pt.Trajectory(xyz=np.array([frame_coords]), top=topology))
             else:
                 self.cache(pt.Trajectory(xyz=frame_coords, top=topology))
-            pop_range()
 
         if self.center is None or self.lengths is None or self.padding is None:
             logger.warning(
@@ -570,9 +531,7 @@ class Feature:
             # Crop first (on the untranslated coordinates, via shifted bounds), then
             # only translate the atoms that survive the crop.
             offset = self.__center_offset - focal_point.astype(np.float32)
-            push_range("query.crop", category="query")
             mask = crop(frame_coords, self.lengths, self.padding, self.spacing, offset)
-            pop_range()
 
             if np.count_nonzero(mask) == 0:
                 logger.warning(
@@ -581,57 +540,50 @@ class Feature:
 
             # Get the boolean array of residues within the bounding box
             if self.byres:
-                # NOTE: two full-topology passes (the unique over the masked
-                # resids and the isin lookup). Annotated on its own because it
-                # scales with n_atoms even when few atoms are in the box.
-                push_range("query.byres", category="query")
-                res_inbox = np.unique(self.resids[mask])
-                final_mask = np.isin(self.resids, res_inbox)
-                pop_range()
+                with nvtx_range("query.byres", category="query"):
+                    res_inbox = np.unique(self.resids[mask])
+                    final_mask = np.isin(self.resids, res_inbox)
             else:
                 final_mask = mask
             # Apply the selected atoms
             if self.selection is not None:
-                final_mask = final_mask * self.selected
-            push_range("query.gather", category="query")
-            final_coords = _gather_translate_kernel(frame_coords, final_mask, offset)
-            pop_range()
+                with nvtx_range("query.selection", category="query"):
+                    final_mask = final_mask * self.selected
+            with nvtx_range("query.gather", category="query"):
+                final_coords = commands.host_actions.gather_translate(
+                    frame_coords, final_mask, offset
+                )
             logger.debug(
                 f"Returned {np.count_nonzero(final_mask)}; Selected {np.count_nonzero(self.selected)}; Total {len(final_mask)}. "
             )
             return final_mask, final_coords
 
+    @annotate("dispatch.grid", category="gpu")
     def _dispatch_grid(self, command, coords, weights, *parameters):
         """Queue into the shared context; retain the pinned result until collection."""
         dims = tuple(self.dims)
-        push_range("dispatch.cast", category="gpu")
-        coords = np.ascontiguousarray(coords, dtype=np.float32)
-        weights = np.ascontiguousarray(weights, dtype=np.float32)
-        grid_dims = np.asarray(dims, dtype=np.int32)
-        pop_range()
-        push_range("dispatch.enqueue", category="gpu")
+        # Kernels launch asynchronously; the busy-time window starts here.
+        t_launch = time.perf_counter() if Feature.gpu_busy_capture else None
         pending = getattr(commands.all_actions, "_dispatch_" + command)(
-            coords,
-            weights,
-            grid_dims,
+            np.ascontiguousarray(coords, dtype=np.float32),
+            np.ascontiguousarray(weights, dtype=np.float32),
+            np.asarray(dims, dtype=np.int32),
             float(self.spacing),
             float(self.cutoff),
             *parameters,
         )
-        pop_range()
 
         def collect():
-            push_range("collect.result", category="gpu")
-            result = pending.result().reshape(dims)
-            pop_range()
-            if command == "density_flow":
-                push_range("collect.nancheck", category="gpu")
-                has_nan = np.isnan(result).any()
-                pop_range()
-                if has_nan:
-                    log.warning(
-                        f"Found nan in the return: {np.count_nonzero(np.isnan(result))}"
-                    )
+            with nvtx_range("collect.result", category="gpu"):
+                result = pending.result()
+            if Feature.gpu_busy_capture:
+                # pending.result() syncs the stream; elapsed time is the busy window.
+                Feature.gpu_busy_seconds += time.perf_counter() - t_launch
+            result = result.reshape(dims)
+            if command == "density_flow" and np.isnan(result).any():
+                log.warning(
+                    f"Found nan in the return: {np.count_nonzero(np.isnan(result))}"
+                )
             return result
 
         return collect
@@ -642,6 +594,15 @@ class Feature:
         return self._dispatch_grid(
             "frame_voxelize", coords, weights, float(self.sigma), 0
         )
+
+    def _measure(self, func, *args):
+        """Run a synchronous CUDA command, accumulating the busy-time window."""
+        if Feature.gpu_busy_capture:
+            t = time.perf_counter()
+            ret = func(*args)
+            Feature.gpu_busy_seconds += time.perf_counter() - t
+            return ret
+        return func(*args)
 
     def run(self, coords, weights):
         """
@@ -666,15 +627,20 @@ class Feature:
             )
             return np.zeros(self.dims, dtype=np.float32)
         st = time.perf_counter()
-        ret = commands.frame_voxelize(
-            coords, weights, self.dims, self.spacing, self.cutoff, self.sigma
+        ret = self._measure(
+            commands.frame_voxelize,
+            coords,
+            weights,
+            self.dims,
+            self.spacing,
+            self.cutoff,
+            self.sigma,
         )
         logger.debug(
             f"Timing_STAT: {time.perf_counter() - st:.6f} seconds for {coords.shape[0]} atoms"
         )
         return ret
 
-    @annotate("Feature.dump", category="dump")
     def dump(self, result):
         """
         Dump the result feature to an HDF5 file, Feature.outfile and Feature.outkey should be set in its child class (Either via __init__ or hook function)
@@ -1349,7 +1315,7 @@ class Hydrophobicity(Feature):
 ###############################################################################
 # Label-Tyep Features
 ###############################################################################
-@annotate("cache_properties", category="cache")
+@annotate("cache.properties", category="cache")
 def cache_properties(trajectory, property_type, **kwargs):
     """
     Cache the required atomic properties for the trajectory (called in the :func:`nearl.features.DynamicFeature.cache`).
@@ -1620,7 +1586,6 @@ class DynamicFeature(Feature):
         assert isinstance(value, str), "The weight type should be a string"
         self._weight_type = value
 
-    @annotate("DynamicFeature.cache", category="cache")
     def cache(self, trajectory):
         """
         Take the required weight type (self.weight_type) and cache the weights for each atom in the trajectory
@@ -1647,53 +1612,70 @@ class DynamicFeature(Feature):
         assert len(frame_coords.shape) == 3, (
             f"{self.classname}::Warning: from feature ({self.__str__()}): The coordinates should follow the convention (frames, atoms, 3); "
         )
+        assert focal_point.shape.__len__() == 1, (
+            f"The focal point should be a 1D array with length 3, rather than the given {focal_point.shape}"
+        )
 
-        selected_coords = []
-        selected_weights = []
-        max_atom_nr = 0
-        zero_count = 0
-        # NOTE: one base-class query per frame; the crop itself is cheap now, so
-        # this range measures the residual per-frame Python/gather overhead.
-        push_range("query.per_frame", category="query")
-        for _idx, frame in enumerate(frame_coords):
-            # Operation on each frame (Frame is modified inplace)
-            idx_inbox, coord_inbox = super().query(topology, frame, focal_point)
+        # Crop/translate/gather run once for the whole batch, not once per frame.
+        if (len(self.resids) != topology.n_atoms) or self.force_recache:
+            logger.info(f"{self}: Dealing with inhomogeneous topology")
+            self.cache(pt.Trajectory(xyz=frame_coords, top=topology))
 
-            atomnr_inbox = np.count_nonzero(idx_inbox)
-            if atomnr_inbox > self.MAX_ALLOWED_ATOMS:
-                logger.warning(
-                    f"{self.classname}: The maximum allowed atom slice is {self.MAX_ALLOWED_ATOMS} but the maximum atom number is {atomnr_inbox}"
-                )
-            zero_count += 1 if atomnr_inbox == 0 else 0
-            atomnr_inbox = min(atomnr_inbox, self.MAX_ALLOWED_ATOMS)
+        n_frames, n_atoms = frame_coords.shape[0], frame_coords.shape[1]
 
-            selected_coords.append(coord_inbox[:atomnr_inbox])
-            selected_weights.append(self.cached_array[idx_inbox][:atomnr_inbox])
-            max_atom_nr = max(max_atom_nr, atomnr_inbox)
-        pop_range()
-
-        if zero_count > 0 and config.verbose():
+        if self.center is None or self.lengths is None or self.padding is None:
             logger.warning(
-                f"{self.classname}: {zero_count} out of {len(frame_coords)} frames has no atoms in the box. The coordinates will be padded with {self.DEFAULT_COORD} and 0.0 for the weights."
+                f"{self} Skipping the coordinates cropping due to the missing center, lengths or padding information"
+            )
+            mask = np.ones((n_frames, n_atoms), dtype=np.bool_)
+            offset = np.zeros(3, dtype=np.float32)
+        else:
+            offset = self.center - self.spacing / 2 - focal_point.astype(np.float32)
+            mask = crop(
+                frame_coords.reshape(-1, 3),
+                self.lengths,
+                self.padding,
+                self.spacing,
+                offset,
+            ).reshape(n_frames, n_atoms)
+
+            if self.selection is not None:
+                with nvtx_range("query.selection", category="query"):
+                    mask = mask & self.selected
+
+            if self.byres:
+                with nvtx_range("query.byres", category="query"):
+                    resids = self.resids
+                    for f in range(n_frames):
+                        res_inbox = np.unique(resids[mask[f]])
+                        mask[f] = np.isin(resids, res_inbox)
+
+        with nvtx_range("query.batched_gather", category="query"):
+            coords, weights, raw_counts, max_atom_nr = (
+                commands.host_actions.batched_gather(
+                    frame_coords,
+                    mask,
+                    offset,
+                    self.cached_array,
+                    self.MAX_ALLOWED_ATOMS,
+                    self.DEFAULT_COORD,
+                )
             )
 
-        # Pack the per-frame selections into the padded (F, max_atom_nr, ...) arrays
-        push_range("query.assemble", category="query")
-        coords = np.full(
-            (len(frame_coords), max_atom_nr, 3), self.DEFAULT_COORD, dtype=np.float32
-        )
-        weights = np.zeros((len(frame_coords), max_atom_nr), dtype=np.float32)
-        for idx, (coord_frame, weight_frame) in enumerate(
-            zip(selected_coords, selected_weights)
-        ):
-            atomnr_inbox = len(coord_frame)
-            coords[idx, :atomnr_inbox] = coord_frame
-            weights[idx, :atomnr_inbox] = weight_frame
+        if np.any(raw_counts > self.MAX_ALLOWED_ATOMS):
+            logger.warning(
+                f"{self.classname}: The maximum allowed atom slice is {self.MAX_ALLOWED_ATOMS} but the maximum atom number is {int(raw_counts.max())}"
+            )
+        zero_count = int(np.count_nonzero(raw_counts == 0))
+        if zero_count > 0 and config.verbose():
+            logger.warning(
+                f"{self.classname}: {zero_count} out of {n_frames} frames has no atoms in the box. The coordinates will be padded with {self.DEFAULT_COORD} and 0.0 for the weights."
+            )
+
         ret_coord = np.ascontiguousarray(coords[:, :max_atom_nr], dtype=np.float32)
         ret_weight = np.ascontiguousarray(
             weights[:, :max_atom_nr].flatten(), dtype=np.float32
         )
-        pop_range()
         return ret_coord, ret_weight
 
     def run(self, frames, weights):
@@ -1750,8 +1732,15 @@ class DensityFlow(DynamicFeature):
 
         """
         st = time.perf_counter()
-        ret_arr = commands.density_flow(
-            frames, weights, self.dims, self.spacing, self.cutoff, self.sigma, self.agg
+        ret_arr = self._measure(
+            commands.density_flow,
+            frames,
+            weights,
+            self.dims,
+            self.spacing,
+            self.cutoff,
+            self.sigma,
+            self.agg,
         )
         logger.debug(
             f"Timing_PDF: {time.perf_counter() - st:.6f} seconds for {frames.shape[1]} atoms"
@@ -1862,8 +1851,15 @@ class MarchingObservers(DynamicFeature):
           The feature array with the dimensions of self.dims
         """
         st = time.perf_counter()
-        ret_arr = commands.marching_observer(
-            coords, weights, self.dims, self.spacing, self.cutoff, self.obs, self.agg
+        ret_arr = self._measure(
+            commands.marching_observer,
+            coords,
+            weights,
+            self.dims,
+            self.spacing,
+            self.cutoff,
+            self.obs,
+            self.agg,
         )
         logger.debug(
             f"Timing_OBS: {time.perf_counter() - st:.6f} seconds for {coords.shape[1]} atoms"

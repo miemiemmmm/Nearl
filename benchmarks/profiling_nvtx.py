@@ -13,17 +13,14 @@ cropping inside ``query``, and the gzip'ed HDF5 ``dump``.
 The script re-executes itself under ``nsys`` and then prints:
 
 - ``nvtx_pushpop_sum``  -- total/average time per NVTX range, i.e. the host-side
-  breakdown. Note that these ranges nest, so ``Featurizer.run`` contains all the
-  others; read the leaves (``query.*``, ``dispatch.*``, ``collect.*``,
-  ``append_hdf_data``) rather than summing the column.
-- ``nvtx_gpu_proj_sum`` -- for each range, how much GPU work it projects onto.
-  A range with a large CPU time and near-zero projected GPU time is a host-side
-  bottleneck.
-- ``cuda_gpu_kern_sum`` -- kernel time, for the device side of the comparison.
+  breakdown. Worker threads have separate stacks. Nested timings overlap.
+- nvtx_gpu_proj_sum -- GPU work attributed to each host range.
+- cuda_gpu_kern_sum -- kernel time.
+- cuda_gpu_mem_time_sum -- H2D and D2H transfer times.
 
 nsys CPU sampling is disabled by default (``--sample=none``): it needs
 ``kernel.perf_event_paranoid <= 2`` and Ubuntu ships 4, so on such a host nsys
-warns and silently collects nothing. None of the three reports use it. Pass
+warns and silently collects nothing. None of the reports use it. Pass
 ``--cpu-sampling`` after lowering the sysctl if you want native backtraces on top.
 
 Usage:
@@ -37,18 +34,17 @@ import os
 import pathlib
 import subprocess
 import sys
-import warnings
 
-warnings.filterwarnings("ignore")
-
-import nearl
-import nearl.features
-import nearl.featurizer
-import nearl.io
+import h5py
 
 CHILD_ENV = "NEARL_NVTX_PROFILING_CHILD"
 
-REPORTS = ("nvtx_pushpop_sum", "nvtx_gpu_proj_sum", "cuda_gpu_kern_sum")
+REPORTS = (
+    "nvtx_pushpop_sum",
+    "nvtx_gpu_proj_sum",
+    "cuda_gpu_kern_sum",
+    "cuda_gpu_mem_time_sum",
+)
 
 
 def parse_args():
@@ -85,6 +81,11 @@ def parse_args():
 
 
 def build_featurizer(args):
+    import nearl
+    import nearl.features
+    import nearl.featurizer
+    import nearl.io
+
     loader = nearl.io.TrajectoryLoader(
         nearl.get_example_data(args.datadir)["MINI_TRAJSET"]
     )
@@ -123,23 +124,37 @@ def build_featurizer(args):
 
 
 def run_workload(args):
-    if os.path.exists(args.outfile):
-        os.remove(args.outfile)
+    os.environ["NEARL_NVTX"] = "1"
+    from nearl.profiling import NVTX_AVAILABLE
+
+    if not NVTX_AVAILABLE:
+        raise RuntimeError(
+            "Install nvtx and unset NVTX_DISABLE to collect profiling ranges"
+        )
+    # Reserve the path exclusively, including when launched outside nsys.
+    with h5py.File(args.outfile, "x"):
+        pass
     build_featurizer(args).run()
 
 
 def profile_under_nsys(args):
     """Re-run this script under nsys, then print the NVTX and kernel reports."""
     report = pathlib.Path(args.report)
-    for suffix in (".nsys-rep", ".sqlite"):
-        report.with_suffix(suffix).unlink(missing_ok=True)
+    for path in (
+        pathlib.Path(args.outfile),
+        pathlib.Path(f"{report}.nsys-rep"),
+        pathlib.Path(f"{report}.sqlite"),
+    ):
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(
+                f"Choose a fresh output path. Refusing to overwrite {path}"
+            )
 
     env = dict(os.environ, **{CHILD_ENV: "1"})
     cmd = [
         "nsys",
         "profile",
         "--trace=cuda,nvtx",
-        "--force-overwrite=true",
         "--output",
         str(report),
     ]
@@ -157,10 +172,10 @@ def profile_under_nsys(args):
         print("[nsys] profiling run failed", file=sys.stderr)
         return 1
 
-    rep = str(report.with_suffix(".nsys-rep"))
+    rep = f"{report}.nsys-rep"
     for name in REPORTS:
         print(f"\n{'=' * 78}\n{name}\n{'=' * 78}", flush=True)
-        subprocess.run(["nsys", "stats", "--report", name, "--force-export=true", rep])
+        subprocess.run(["nsys", "stats", "--report", name, rep], check=True)
     return 0
 
 

@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import json
 import logging
 import threading
@@ -6,7 +7,7 @@ import time
 
 import numpy as np
 
-from . import config, constants, log, utils
+from . import config, constants, features, log, utils
 from .pipeline import (
     _ERROR,
     _SENTINEL,
@@ -14,13 +15,65 @@ from .pipeline import (
     PipelineCancelled,
     PrefetchBuffer,
 )
-from .profiling import annotate, nvtx_range, pop_range, push_range
+from .profiling import annotate, nvtx_range
 
 __all__ = [
     "Featurizer",
 ]
 
 logger = logging.getLogger(__name__)
+
+
+class _ProducerWorker:
+    """
+    Per-thread state for a CPU producer thread.
+
+    The featurizer's trajectory-scoped state (``traj``, ``FOCALPOINTS``,
+    ``FRAMESLICES``, ...) and the per-feature caches must not be shared by
+    concurrent producers, so each worker owns a private copy plus a private
+    clone of the feature set.
+
+    Attributes
+    ----------
+    traj : pytraj.Trajectory
+      The trajectory currently being processed by this worker.
+    FRAMENUMBER : int
+      Number of frames in the active trajectory.
+    SLICENUMBER : int
+      Number of frame-slices in the active trajectory.
+    FRAMESLICES : list of slice
+      The frame-slices of the active trajectory.
+    FOCALPOINTS : np.ndarray or None
+      Parsed focal points for the active trajectory.
+    FOCALNUMBER : int
+      Number of focal points per frame-slice.
+    frame_slice : slice
+      The frame-slice currently being processed.
+    features : list of :class:`nearl.features.Feature`
+      Private clones of the featurizer's feature set, used for ``cache`` and
+      ``query`` so that concurrent workers do not share mutable feature state.
+    """
+
+    __slots__ = (
+        "FOCALNUMBER",
+        "FOCALPOINTS",
+        "FRAMENUMBER",
+        "FRAMESLICES",
+        "SLICENUMBER",
+        "features",
+        "frame_slice",
+        "traj",
+    )
+
+    def __init__(self, features):
+        self.traj = None
+        self.FRAMENUMBER = 0
+        self.SLICENUMBER = 0
+        self.FRAMESLICES = []
+        self.FOCALPOINTS = None
+        self.FOCALNUMBER = 0
+        self.frame_slice = None
+        self.features = features
 
 
 def wrapper_runner(func, args):
@@ -56,31 +109,20 @@ def _run_prepared_tasks(featurizer, tasks, feature_map):
             # A custom feature may itself use CUDA during query().
             if pending is not None and not async_feature:
                 collect, pending = pending, None
-                push_range("collect", category="gpu")
                 results.append(collect())
-                pop_range()
-            push_range("query", category="query")
-            queried = feature.query(*query_args)
-            pop_range()
+            with nvtx_range("query", category="query"):
+                queried = feature.query(*query_args)
             if pending is not None:
                 collect, pending = pending, None
-                push_range("collect", category="gpu")
                 results.append(collect())
-                pop_range()
             # Preserve custom run() implementations rather than bypassing them.
             if async_feature:
-                push_range("dispatch", category="gpu")
                 pending = feature._dispatch(*queried)
-                pop_range()
             else:
-                push_range("run", category="gpu")
                 results.append(feature.run(*queried))
-                pop_range()
         if pending is not None:
             collect, pending = pending, None
-            push_range("collect", category="gpu")
             results.append(collect())
-            pop_range()
     finally:
         if pending is not None:
             pending()  # Drain CUDA if preparation of the next input raises.
@@ -184,11 +226,10 @@ class Featurizer:
             parms.get("time_window", 1)
         )  # The time window for the trajectory (default is 1), Simple integer.
         if self.time_window > constants.MAX_FRAME_NUMBER:
-            logger.warning(
+            raise ValueError(
                 f"{self.__class__.__name__}: the time window ({self.time_window}) exceeds "
-                f"the {constants.MAX_FRAME_NUMBER} frames the CUDA kernels can aggregate; "
-                f"only the first {constants.MAX_FRAME_NUMBER} frames of each slice "
-                "will contribute to the dynamic features."
+                f"the {constants.MAX_FRAME_NUMBER} frames a single kernel launch can "
+                "cover; use a shorter time window."
             )
 
         # Get common feature parameters to hook the features
@@ -238,6 +279,16 @@ class Featurizer:
         # further ahead of the GPU consumer, at the cost of more memory.
         self._prefetch_capacity = int(parms.get("prefetch_capacity", 2))
         self._writer_capacity = int(parms.get("writer_capacity", 16))
+
+        # Background CPU producer threads; each owns a private feature-set clone
+        # and processes a disjoint subset of trajectories.
+        self._producer_threads = int(parms.get("producer_threads", 2))
+
+        # Accumulate GPU busy time during run(); disable to skip the per-dispatch timing overhead.
+        self._gpu_busy_capture = bool(
+            parms.get("gpu_busy_capture", kwargs.get("gpu_busy_capture", True))
+        )
+        features.Feature.gpu_busy_capture = self._gpu_busy_capture
 
         self.classname = self.__class__.__name__
         if config.verbose():
@@ -359,7 +410,7 @@ class Featurizer:
         self.SLICENUMBER = self.FRAMENUMBER // self.time_window
         if self.SLICENUMBER == 0:
             logger.warning(
-                f"{self.classname}: No frame slice is available. The trajectory have {self.FRAMENUMBER} frames and the time window is {self.time_window}."
+                f"{self.classname}: No frame slice is available. The trajectory has {self.FRAMENUMBER} frames and the time window is {self.time_window}."
             )
         if self.FRAMENUMBER % self.time_window != 0 and self.FRAMENUMBER != 1:
             logger.warning(
@@ -481,66 +532,97 @@ class Featurizer:
                 f"Unexpected focus format: {format}. Please choose from 'mask', 'absolute', 'index', 'function'"
             )
 
-    @annotate("Featurizer.parse_focus", category="focus")
     def parse_focus(self):
         """
         After registering the active trajectory, parse the focal points for each frame-slice in the ``run`` method.
         The resulting shape will be a 3D array with the shape ``(slice_number, focus_number, 3)``
 
+        Notes
+        -----
+        Thin wrapper around :meth:`_parse_focus` operating on the featurizer's
+        own state; the multi-producer schedule passes a :class:`_ProducerWorker`
+        instead.
         """
-        # Parse the focus points to the correct format
-        self.FOCALPOINTS = np.full(
-            (self.SLICENUMBER, len(self.FOCALPOINTS_PROTOTYPE), 3),
+        return self._parse_focus(self)
+
+    @annotate("Featurizer.parse_focus", category="focus")
+    def _parse_focus(self, worker):
+        """
+        Parse the focal points for each frame-slice of the worker's active
+        trajectory, with the shape ``(slice_number, focus_number, 3)``.
+
+        Parameters
+        ----------
+        worker : :class:`_ProducerWorker` or :class:`Featurizer`
+          The object holding the active trajectory and parsed focal points;
+          the featurizer itself in the single-producer schedule.
+        """
+        # For "json" the prototype is a file path, not a focal list; it always writes one focal point per slice.
+        focal_number = (
+            1 if self.FOCALPOINTS_TYPE == "json" else len(self.FOCALPOINTS_PROTOTYPE)
+        )
+        worker.FOCALPOINTS = np.full(
+            (worker.SLICENUMBER, focal_number, 3),
             99999,
             dtype=np.float32,
         )
-        logger.debug(f"Shape of the focal points prototype: {self.FOCALPOINTS.shape}")
-        self.FOCALNUMBER = len(self.FOCALPOINTS_PROTOTYPE)
+        logger.debug(f"Shape of the focal points prototype: {worker.FOCALPOINTS.shape}")
+        worker.FOCALNUMBER = focal_number
         if self.FOCALPOINTS_TYPE == "mask":
             # Get the center of geometry for the frames with self.interval
             for midx, mask in enumerate(self.FOCALPOINTS_PROTOTYPE):
-                selection = self.traj.top.select(mask)
+                selection = worker.traj.top.select(mask)
                 if len(selection) == 0:
                     log.warning(
-                        f"{self.classname}: The trajectory {self.traj.identity} does not have any atoms in the selection {mask}"
+                        f"{self.classname}: The trajectory {worker.traj.identity} does not have any atoms in the selection {mask}"
                     )
                     return False
-                for fidx in range(self.SLICENUMBER):
-                    frame = self.traj.xyz[fidx * self.time_window]
-                    self.FOCALPOINTS[fidx, midx] = np.mean(frame[selection], axis=0)
+                for fidx in range(worker.SLICENUMBER):
+                    frame = worker.traj.xyz[fidx * self.time_window]
+                    worker.FOCALPOINTS[fidx, midx] = np.mean(frame[selection], axis=0)
             return 1
         elif self.FOCALPOINTS_TYPE == "index":
             for midx, mask in enumerate(self.FOCALPOINTS_PROTOTYPE):
-                for idx, frame in enumerate(self.traj.xyz[:: self.time_window]):
-                    if idx >= self.SLICENUMBER:
+                for idx, frame in enumerate(worker.traj.xyz[:: self.time_window]):
+                    if idx >= worker.SLICENUMBER:
                         break
-                    self.FOCALPOINTS[idx, midx] = np.mean(frame[mask], axis=0)
+                    worker.FOCALPOINTS[idx, midx] = np.mean(frame[mask], axis=0)
             return 1
 
         elif self.FOCALPOINTS_TYPE == "absolute":
             for focusidx, focus in enumerate(self.FOCALPOINTS_PROTOTYPE):
                 assert len(focus) == 3, "The focus should be a 3D coordinate"
                 logger.debug(f"Shape of the focus: {focus.shape}")
-                for idx, _frame in enumerate(self.traj.xyz[:: self.time_window]):
-                    if idx >= self.SLICENUMBER:
+                for idx, _frame in enumerate(worker.traj.xyz[:: self.time_window]):
+                    if idx >= worker.SLICENUMBER:
                         break
-                    self.FOCALPOINTS[idx, focusidx] = focus
+                    worker.FOCALPOINTS[idx, focusidx] = focus
             return 1
 
         elif self.FOCALPOINTS_TYPE == "json":
             with open(self.FOCALPOINTS_PROTOTYPE) as f:
                 focus = json.load(f)
-                indices = focus[utils.get_pdbcode(self.traj.identity)]
+                indices = focus[utils.get_pdbcode(worker.traj.identity)]
             indices = np.array(indices, dtype=int)
-            for idx, frame in enumerate(self.traj.xyz[:: self.time_window]):
-                if idx >= self.SLICENUMBER:
+            for idx, frame in enumerate(worker.traj.xyz[:: self.time_window]):
+                if idx >= worker.SLICENUMBER:
                     break
                 focus = np.mean(frame[indices], axis=0)
-                self.FOCALPOINTS[0, idx] = focus
+                worker.FOCALPOINTS[idx, 0] = focus
             return 1
 
         else:
             raise ValueError(f"Unexpected focus format: {self.FOCALPOINTS_TYPE}")
+
+    @property
+    def gpu_busy_time(self):
+        """
+        Total wall-clock time (seconds) the GPU was busy during the last
+        ``run()``: the accumulated dispatch-to-collection window of every CUDA
+        kernel (see ``features.Feature.gpu_busy_seconds``). A lower bound on
+        GPU utilization; excludes idle time waiting for CPU work.
+        """
+        return features.Feature.gpu_busy_seconds
 
     @annotate("Featurizer.run", category="io")
     def run(self):
@@ -549,9 +631,9 @@ class Featurizer:
 
         The pipeline is overlapped with background threads:
 
-        * A **CPU producer** thread runs all the CPU preprocessing (trajectory
+        * **CPU producer** thread(s) run all the CPU preprocessing (trajectory
           loading, focal-point parsing, weight caching and coordinate cropping)
-          and deposits the resulting GPU tasks onto a :class:`PrefetchBuffer`.
+          and deposit the resulting GPU tasks onto a :class:`PrefetchBuffer`.
         * The **main process** consumes the GPU tasks from the buffer and
           launches the CUDA kernels (``Feature.run``).
         * An :class:`AsyncWriter` thread drains the results and writes them to
@@ -561,6 +643,11 @@ class Featurizer:
         preprocessing for task ``N + 1`` overlaps with the GPU compute of task
         ``N``, and the HDF5 writes overlap with the next kernel launch.
 
+        When ``producer_threads > 1``, the CPU preprocessing is additionally
+        parallelized across trajectories: each producer owns a private clone of
+        the feature set and processes a disjoint subset of the trajectories.
+        This helps when the CPU preprocessing is the bottleneck.
+
         The overlap depends on the CUDA extension releasing the GIL around each
         kernel launch (``py::gil_scoped_release`` in ``src/actions_py.cpp``);
         while it is held no background thread can run and this degenerates to
@@ -568,45 +655,93 @@ class Featurizer:
 
         In exchange, that release makes the extension re-entrant, which the
         global device context is not. Only this loop may launch kernels: the
-        producer confines itself to ``cache``/``query`` and the writer to
+        producers confine themselves to ``cache``/``query`` and the writer to
         ``dump``, none of which enter the extension. Adding a second consumer
         thread, or a feature whose ``cache`` calls a kernel, would race on the
         shared device buffers.
         """
+        # Reset the GPU busy-time accumulator for this run.
+        features.Feature.gpu_busy_seconds = 0.0
+
         buffer = PrefetchBuffer(capacity=self._prefetch_capacity)
         writer = AsyncWriter(self._dump_result, capacity=self._writer_capacity)
 
-        producer = threading.Thread(
-            target=self._produce_tasks,
-            args=(buffer,),
-            name="nearl-cpu-producer",
-            daemon=True,
-        )
-        producer.start()
+        if self._producer_threads <= 1:
+            # Single-producer schedule: the producer owns the featurizer's
+            # mutable state and closes the buffer itself; no coordinator needed.
+            producers = [
+                threading.Thread(
+                    target=self._produce_tasks,
+                    args=(buffer,),
+                    name="nearl-cpu-producer",
+                    daemon=True,
+                )
+            ]
+            coordinator = None
+        else:
+            # Multi-producer schedule: each worker gets a disjoint trajectory
+            # chunk and a private feature-set clone.
+            traj_indices = np.array_split(
+                np.arange(self.TRAJECTORYNUMBER), self._producer_threads
+            )
+            producers = []
+            for wid, indices in enumerate(traj_indices):
+                if len(indices) == 0:
+                    continue
+                worker = _ProducerWorker(self._clone_features())
+                producers.append(
+                    threading.Thread(
+                        target=self._produce_worker,
+                        args=(worker, buffer, indices),
+                        name=f"nearl-cpu-producer-{wid}",
+                        daemon=True,
+                    )
+                )
+
+            # Coordinator: join all producers, then enqueue the single sentinel
+            # (a second one would stop the consumer early).
+            coordinator = threading.Thread(
+                target=self._coordinate_producers,
+                args=(buffer, producers),
+                name="nearl-cpu-producer-coordinator",
+                daemon=True,
+            )
+
+        for producer in producers:
+            producer.start()
+        if coordinator is not None:
+            coordinator.start()
 
         try:
             while True:
-                # A long "wait" range means the CPU producer is the bottleneck
-                with nvtx_range("Featurizer.wait", category="io"):
-                    item = buffer.get()
+                item = buffer.get()
                 if item is _SENTINEL:
                     break
                 if item[0] is _ERROR:
                     raise item[1]
-                feature, queried = item
-                # Launch the GPU kernel on the main process
-                with nvtx_range(feature.classname, category="gpu"):
-                    result = feature.run(*queried)
-                # Hand the result to the background writer (async HDF5 dump)
-                with nvtx_range("Featurizer.submit", category="dump"):
+                if self._producer_threads <= 1:
+                    # Single item: one ``(feature, queried)`` GPU task.
+                    feature, queried = item
+                    # Launch the GPU kernel on the main process
+                    with nvtx_range("feature.run", category="gpu"):
+                        result = feature.run(*queried)
+                    # Hand the result to the background writer (async HDF5 dump)
                     writer.submit(feature, result)
+                else:
+                    # Sample bundle: one GPU task per feature, in feature order;
+                    # keeps output datasets row-aligned across producers.
+                    for feature, queried in item:
+                        with nvtx_range("feature.run", category="gpu"):
+                            result = feature.run(*queried)
+                        writer.submit(feature, result)
         finally:
-            # Anything raised above (a kernel error, a missing extension) leaves
-            # the producer parked in buffer.put() on a full buffer. Cancel it
-            # first: joining a stranded producer would hang the process instead
-            # of surfacing the exception.
+            # Cancel first: a producer parked in put() on a full buffer would
+            # hang the join below.
             buffer.cancel()
-            producer.join()
+            for producer in producers:
+                producer.join()
+            if coordinator is not None:
+                coordinator.join()
             writer.close()
             # Close any persistent HDF5 file handles held by the features
             for feat in self.FEATURESPACE:
@@ -614,10 +749,91 @@ class Featurizer:
 
         log(f"{self.classname}: All trajectories and tasks are finished. \n")
 
+    def _clone_features(self):
+        """
+        Return a shallow copy of the feature set.
+
+        ``cache``/``query`` write trajectory-scoped state (``cached_array``,
+        ``selected``, ...) onto the feature, so each producer thread needs its
+        own instances. A shallow copy shares the immutable configuration
+        (dims, spacing, cutoff, ...) while giving each thread its own mutable
+        slots, which are always reassigned, never mutated in place. The
+        class-level ``_topology_cache`` stays shared, read-mostly.
+        """
+        clones = []
+        for feat in self.FEATURESPACE:
+            clone = copy.copy(feat)
+            # A shallow copy also copies instance attributes that shadow a
+            # method -- the pattern any profiler or monkeypatch uses. Those are
+            # closures bound to the *original*, so the clone would silently
+            # dispatch back to it and every worker would share one feature's
+            # trajectory state. Drop them; the class method is correct here.
+            for name, value in vars(feat).items():
+                if callable(value) and callable(getattr(type(feat), name, None)):
+                    delattr(clone, name)
+                    logger.warning(
+                        f"{self.classname}: dropped the instance-level override of "
+                        f"{type(feat).__name__}.{name} when cloning for a producer "
+                        f"thread; it is bound to the original feature and would "
+                        f"make the workers share state. Patch the class instead."
+                    )
+            clones.append(clone)
+        return clones
+
+    def _setup_worker_trajectory(self, worker, traj):
+        """
+        Attach a trajectory to a worker and compute its frame-slices.
+
+        Mirrors the :attr:`traj` setter, but writes the trajectory-scoped state
+        onto the worker instead of the featurizer.
+
+        Parameters
+        ----------
+        worker : :class:`_ProducerWorker`
+          The worker to attach the trajectory to.
+        traj : pytraj.Trajectory
+          The trajectory to process.
+        """
+        worker.traj = traj
+        worker.FRAMENUMBER = traj.n_frames
+        worker.SLICENUMBER = worker.FRAMENUMBER // self.time_window
+        if worker.SLICENUMBER == 0:
+            logger.warning(
+                f"{self.classname}: No frame slice is available. The trajectory has {worker.FRAMENUMBER} frames and the time window is {self.time_window}."
+            )
+        if worker.FRAMENUMBER % self.time_window != 0 and worker.FRAMENUMBER != 1:
+            logger.warning(
+                f"{self.classname}: the number of frames ({worker.FRAMENUMBER}) is not divisible by the time window ({self.time_window}). The last few frames will be ignored."
+            )
+        frame_array = np.array(
+            [0, *np.cumsum([self.time_window] * worker.SLICENUMBER).tolist()]
+        )
+        worker.FRAMESLICES = [
+            np.s_[frame_array[i] : frame_array[i + 1]]
+            for i in range(worker.SLICENUMBER)
+        ]
+
+    def _coordinate_producers(self, buffer, producers):
+        """
+        Join all producer threads, then enqueue the single end-of-stream
+        sentinel once every producer has finished.
+
+        Parameters
+        ----------
+        buffer : :class:`nearl.pipeline.PrefetchBuffer`
+          The buffer to close.
+        producers : list of threading.Thread
+          The producer threads to join.
+        """
+        for producer in producers:
+            producer.join()
+        buffer.close()
+
+    @annotate("Featurizer.produce", category="io")
     def _produce_tasks(self, buffer):
         """
-        Background CPU producer: run all CPU preprocessing and feed GPU tasks to
-        the buffer.
+        Background CPU producer (single-producer schedule): run all CPU
+        preprocessing and feed GPU tasks to the buffer.
 
         This method runs on a single background thread. It owns the mutable
         featurizer state (``self.traj``, ``self.FOCALPOINTS``, ``self.FRAMESLICES``
@@ -628,88 +844,193 @@ class Featurizer:
         Parameters
         ----------
         buffer : :class:`nearl.pipeline.PrefetchBuffer`
-          The buffer onto which ``(feature, queried)`` GPU tasks are deposited.
+          The buffer onto which ``(feature, queried)`` GPU tasks are
+          deposited, one per feature per sample. The buffer is closed (a
+          single end-of-stream sentinel is enqueued) once every task has been
+          produced.
         """
         try:
             for tid in range(self.TRAJECTORYNUMBER):
-                # Setup the trajectory and its related parameters such as slicing of the trajectory
-                with nvtx_range("Featurizer.load_trajectory", category="io"):
+                # Attach the trajectory and compute its frame slices
+                with nvtx_range("trajectory.load", category="io"):
                     self.traj = self.TRAJLOADER[tid]
                 msg = f"Processing the trajectory {tid + 1} ({self.traj.identity}) with {self.SLICENUMBER} frame slices"
                 log(f"{self.classname}: {msg:=^80}")
                 st = time.perf_counter()
-                with nvtx_range("Featurizer.trajectory", category="io"):
-                    if self.FOCALPOINTS_PROTOTYPE is not None:
-                        # NOTE: Re-parse the focal points for each trajectory
-                        # Expected output shape is (self.SLICENUMBER, self.FOCALNUMBER, 3) array
-                        focus_state = self.parse_focus()
-                        if focus_state == 0:
-                            log.warning(
-                                f"{self.classname}: Skipping the trajectory {self.traj.identity}(index {tid + 1}) because focal points parsing is failed. "
-                            )
-                            continue
-                        if config.verbose() or config.debug():
-                            log(
-                                f"{self.classname}: Parsing of focal points on trajectory ({tid + 1}/{self.traj.identity}) yeield the shape: {self.FOCALPOINTS.shape}. "
-                            )
 
-                    # Cache the weights for each atoms in the trajectory (run once for each trajectory)
-                    with nvtx_range("Featurizer.cache", category="cache"):
-                        for feat in self.FEATURESPACE:
-                            if config.verbose():
-                                log(
-                                    f"{self.classname}: Caching the weights of feature {feat.classname} for the trajectory {tid + 1}"
-                                )
-                            with nvtx_range(feat.classname, category="cache"):
-                                feat.cache(self.traj)
+                if self.FOCALPOINTS_PROTOTYPE is not None:
+                    # Re-parse the focal points; shape is (SLICENUMBER, FOCALNUMBER, 3)
+                    focus_state = self.parse_focus()
+                    if focus_state == 0:
+                        log.warning(
+                            f"{self.classname}: Skipping the trajectory {self.traj.identity}(index {tid + 1}) because focal points parsing is failed. "
+                        )
+                        continue
+                    if config.verbose() or config.debug():
+                        log(
+                            f"{self.classname}: Parsing of focal points on trajectory ({tid + 1}/{self.traj.identity}) yield the shape: {self.FOCALPOINTS.shape}. "
+                        )
 
-                    task_count = 0
-                    # Pool the actions for each trajectory
-                    for bid in range(self.SLICENUMBER):
-                        self.frame_slice = self.FRAMESLICES[bid]
-                        frames = self.traj.xyz[self.FRAMESLICES[bid]]
-                        if self.FOCALNUMBER > 0:
-                            # After determineing each focus point, run the featurizer for each focus point
-                            for pid in range(self.FOCALNUMBER):
-                                focal_point = self.FOCALPOINTS[bid, pid]
-                                # Crop the trajectory and send the coordinates/trajectory to the featurizer
-                                for fidx in range(self.FEATURENUMBER):
-                                    # NOTE: Isolate the effect on the calculation of the next feature
-                                    with nvtx_range("query", category="query"):
-                                        queried = self.FEATURESPACE[fidx].query(
-                                            self.top, frames, focal_point
-                                        )
-                                    buffer.put((self.FEATURESPACE[fidx], queried))
-                                    task_count += 1
-                        else:
-                            # Without registeration of focal points: focal-point independent features such as label-generation
+                # Cache the per-atom weights once per trajectory
+                for feat in self.FEATURESPACE:
+                    if config.verbose():
+                        log(
+                            f"{self.classname}: Caching the weights of feature {feat.classname} for the trajectory {tid + 1}"
+                        )
+                    with nvtx_range("feature.cache", category="cache"):
+                        feat.cache(self.traj)
+
+                task_count = 0
+                # Enqueue the tasks for each frame slice
+                for bid in range(self.SLICENUMBER):
+                    self.frame_slice = self.FRAMESLICES[bid]
+                    frames = self.traj.xyz[self.FRAMESLICES[bid]]
+                    if self.FOCALNUMBER > 0:
+                        # After determineing each focus point, run the featurizer for each focus point
+                        for pid in range(self.FOCALNUMBER):
+                            focal_point = self.FOCALPOINTS[bid, pid]
+                            # Crop the trajectory and send the coordinates/trajectory to the featurizer
                             for fidx in range(self.FEATURENUMBER):
-                                # Explicitly transfer the topology and frames to get the queried coordinates for the featurizer
                                 with nvtx_range("query", category="query"):
                                     queried = self.FEATURESPACE[fidx].query(
-                                        self.top, frames, [0, 0, 0]
+                                        self.top, frames, focal_point
                                     )
                                 buffer.put((self.FEATURESPACE[fidx], queried))
                                 task_count += 1
+                    else:
+                        # No focal points: focal-point-independent features
+                        for fidx in range(self.FEATURENUMBER):
+                            # Explicitly transfer the topology and frames to get the queried coordinates for the featurizer
+                            with nvtx_range("query", category="query"):
+                                queried = self.FEATURESPACE[fidx].query(
+                                    self.top, frames, [0, 0, 0]
+                                )
+                            buffer.put((self.FEATURESPACE[fidx], queried))
+                            task_count += 1
 
-                    log(
-                        f"{self.classname}: Trajectory {tid + 1} yields {task_count} frame-slices (tasks) for the featurization. "
-                    )
-                    msg = f"Finished the trajectory {tid + 1} / {self.TRAJECTORYNUMBER} with {task_count} tasks in {time.perf_counter() - st:.6f} seconds"
-                    msg = f"{msg:=^80}"
-                    if tid < self.SLICENUMBER - 1:
-                        msg += "\n"
-                    log(f"{self.classname}: {msg}")
+                log(
+                    f"{self.classname}: Trajectory {tid + 1} yields {task_count} frame-slices (tasks) for the featurization. "
+                )
+                msg = f"Finished the trajectory {tid + 1} / {self.TRAJECTORYNUMBER} with {task_count} tasks in {time.perf_counter() - st:.6f} seconds"
+                msg = f"{msg:=^80}"
+                if tid < self.SLICENUMBER - 1:
+                    msg += "\n"
+                log(f"{self.classname}: {msg}")
         except PipelineCancelled:
-            # The consumer stopped early and cancelled us; it is already
-            # raising its own exception, so there is nothing to report.
+            # The consumer is already raising its own exception.
             pass
         except Exception as exc:  # pragma: no cover - surfaced on the main thread
             with contextlib.suppress(PipelineCancelled):
                 buffer.put((_ERROR, exc))
         finally:
+            # No coordinator here, so the producer closes the buffer itself.
             buffer.close()
 
+    @annotate("Featurizer.produce_worker", category="io")
+    def _produce_worker(self, worker, buffer, traj_indices):
+        """
+        Background CPU producer (multi-producer schedule): run all CPU
+        preprocessing for a disjoint subset of trajectories and feed GPU tasks
+        to the buffer.
+
+        The GPU tasks carry the *original* feature (``self.FEATURESPACE[fidx]``)
+        so the single consumer keeps using the original features for
+        ``run``/``dump`` and their persistent HDF5 handles.
+
+        Parameters
+        ----------
+        worker : :class:`_ProducerWorker`
+          The per-thread state and cloned feature set for this producer.
+        buffer : :class:`nearl.pipeline.PrefetchBuffer`
+          The buffer onto which sample bundles (lists of ``(feature,
+          queried)`` GPU tasks, one per feature for a single sample) are
+          deposited.
+        traj_indices : np.ndarray
+          The indices of the trajectories this worker should process.
+        """
+        try:
+            for tid in traj_indices:
+                tid = int(tid)
+                # Attach the trajectory and compute its frame slices
+                with nvtx_range("trajectory.load", category="io"):
+                    self._setup_worker_trajectory(worker, self.TRAJLOADER[tid])
+                msg = f"Processing the trajectory {tid + 1} ({worker.traj.identity}) with {worker.SLICENUMBER} frame slices"
+                log(f"{self.classname}: {msg:=^80}")
+                st = time.perf_counter()
+
+                if self.FOCALPOINTS_PROTOTYPE is not None:
+                    # Re-parse the focal points; shape is (SLICENUMBER, FOCALNUMBER, 3)
+                    focus_state = self._parse_focus(worker)
+                    if focus_state == 0:
+                        log.warning(
+                            f"{self.classname}: Skipping the trajectory {worker.traj.identity}(index {tid + 1}) because focal points parsing is failed. "
+                        )
+                        continue
+                    if config.verbose() or config.debug():
+                        log(
+                            f"{self.classname}: Parsing of focal points on trajectory ({tid + 1}/{worker.traj.identity}) yield the shape: {worker.FOCALPOINTS.shape}. "
+                        )
+
+                # Cache the per-atom weights once per trajectory
+                for feat in worker.features:
+                    if config.verbose():
+                        log(
+                            f"{self.classname}: Caching the weights of feature {feat.classname} for the trajectory {tid + 1}"
+                        )
+                    with nvtx_range("feature.cache", category="cache"):
+                        feat.cache(worker.traj)
+
+                task_count = 0
+                # Enqueue the tasks for each frame slice
+                for bid in range(worker.SLICENUMBER):
+                    worker.frame_slice = worker.FRAMESLICES[bid]
+                    frames = worker.traj.xyz[worker.FRAMESLICES[bid]]
+                    if worker.FOCALNUMBER > 0:
+                        # After determineing each focus point, run the featurizer for each focus point
+                        for pid in range(worker.FOCALNUMBER):
+                            focal_point = worker.FOCALPOINTS[bid, pid]
+                            # One atomic bundle per sample keeps output rows in
+                            # sample order across producers.
+                            bundle = []
+                            for fidx in range(self.FEATURENUMBER):
+                                with nvtx_range("query", category="query"):
+                                    queried = worker.features[fidx].query(
+                                        worker.traj.top, frames, focal_point
+                                    )
+                                bundle.append((self.FEATURESPACE[fidx], queried))
+                            buffer.put(bundle)
+                            task_count += len(bundle)
+                    else:
+                        # No focal points: focal-point-independent features
+                        bundle = []
+                        for fidx in range(self.FEATURENUMBER):
+                            # Explicitly transfer the topology and frames to get the queried coordinates for the featurizer
+                            with nvtx_range("query", category="query"):
+                                queried = worker.features[fidx].query(
+                                    worker.traj.top, frames, [0, 0, 0]
+                                )
+                            bundle.append((self.FEATURESPACE[fidx], queried))
+                        buffer.put(bundle)
+                        task_count += len(bundle)
+
+                log(
+                    f"{self.classname}: Trajectory {tid + 1} yields {task_count} frame-slices (tasks) for the featurization. "
+                )
+                msg = f"Finished the trajectory {tid + 1} / {self.TRAJECTORYNUMBER} with {task_count} tasks in {time.perf_counter() - st:.6f} seconds"
+                msg = f"{msg:=^80}"
+                if tid != int(traj_indices[-1]):
+                    msg += "\n"
+                log(f"{self.classname}: {msg}")
+        except PipelineCancelled:
+            # The consumer is already raising its own exception.
+            pass
+        except Exception as exc:  # pragma: no cover - surfaced on the main thread
+            with contextlib.suppress(PipelineCancelled):
+                buffer.put((_ERROR, exc))
+        # No buffer.close() here: the coordinator enqueues the sentinel after
+        # joining every producer.
+
+    @annotate("writer.dump", category="dump")
     def _dump_result(self, feature, result):
         """
         Callback for the :class:`AsyncWriter`: dump a single result to HDF5.
