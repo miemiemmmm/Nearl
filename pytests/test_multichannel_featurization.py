@@ -131,6 +131,7 @@ def _isolate_cache(monkeypatch):
 @pytest.mark.parametrize("reverse", [False, True])
 def test_multichannel_queries(monkeypatch, reverse, threads, shared):
     monkeypatch.setenv("NEARL_SHARED_QUERY", shared)
+    monkeypatch.setenv("NEARL_QUERY_THREADS", "4")
     channels = _channels()
     if reverse:
         channels = dict(reversed(channels.items()))
@@ -187,6 +188,7 @@ def test_multichannel_grids_match_independent_inputs(
     tmp_path, monkeypatch, threads, shared
 ):
     monkeypatch.setenv("NEARL_SHARED_QUERY", shared)
+    monkeypatch.setenv("NEARL_QUERY_THREADS", "4")
     pytest.importorskip("nearl.all_actions")
     outfile = tmp_path / "channels.h5"
     channels = _channels()
@@ -202,8 +204,10 @@ def test_multichannel_grids_match_independent_inputs(
             )
 
 
+@pytest.mark.parametrize("workers", [1, 2, 4, 8])
 @pytest.mark.parametrize("byres", [True, False])
-def test_shared_window(byres):
+def test_shared_window(byres, workers, monkeypatch):
+    monkeypatch.setenv("NEARL_QUERY_THREADS", str(workers))
     from nearl._shared import query_window
 
     traj = _Trajectory("b", "b")
@@ -342,3 +346,139 @@ def test_mutating_run_cannot_corrupt_sibling(monkeypatch, threads, on_class):
     _pipeline(channels, threads=threads).run()
     assert len(seen) == 8
     assert all(not np.any(coords == -777) for coords in seen)
+
+
+@pytest.mark.parametrize("workers", ["0", "9", "-1", "bad"])
+def test_worker_limit(monkeypatch, workers):
+    from nearl._shared import query_window
+
+    monkeypatch.setenv("NEARL_QUERY_THREADS", workers)
+    traj = _Trajectory("a", "a")
+    channels = _channels()
+    _pipeline(channels)
+    group = list(channels.values())[:2]
+    for f in group:
+        f.cache(traj)
+    with pytest.raises(ValueError, match="NEARL_QUERY_THREADS"):
+        list(query_window(group, traj.top, traj.xyz, FOCI))
+
+
+def test_native_worker_batches_reuse_and_errors():
+    from nearl import host_actions as host
+
+    rng = np.random.default_rng(42)
+    xyz = rng.normal(size=(11, 113, 3))
+    xyz[0] = 100.0
+    boxes = np.array(
+        [[[-1, -1, -1], [1, 1, 1], [i, -i, 0]] for i in range(5)], np.float32
+    )
+    selected = np.arange(113) % 3 != 0
+    resids = np.arange(113) // 3 - 7
+    columns = rng.normal(size=(4, 113)).astype(np.float32)
+
+    def query(pool, cols=columns):
+        return host.query_observers(
+            xyz, boxes, selected, resids, True, cols, 19, 99999.0, pool
+        )
+
+    for count in (0, 9):
+        with pytest.raises(ValueError):
+            host._QueryWorkers(count)
+    pool = host._QueryWorkers(4)
+    with pytest.raises(ValueError):
+        query(pool, columns[:, :-1])
+    pending = query(pool)
+    query(pool, columns * 2)
+    for i, (coords, weights, counts) in enumerate(pending):
+        for f, frame in enumerate(xyz):
+            seeds = selected & (np.abs(frame) < 1).all(axis=1)
+            ids = np.flatnonzero(np.isin(resids, resids[seeds]))
+            assert counts[f] == len(ids)
+            ids = ids[:19]
+            k = len(ids)
+            np.testing.assert_array_equal(
+                coords[f, :k], frame[ids].astype(np.float32) + boxes[i, 2]
+            )
+            np.testing.assert_array_equal(weights[:, f, :k], columns[:, ids])
+            assert (coords[f, k:] == 99999).all() and (weights[:, f, k:] == 0).all()
+
+
+def test_worker_budget_and_shutdown(monkeypatch):
+    from nearl import host_actions
+    from nearl._shared import query_threads
+
+    monkeypatch.setenv("NEARL_QUERY_THREADS", "8")
+    monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
+    monkeypatch.setattr(
+        "os.sched_getaffinity", lambda pid: set(range(4)), raising=False
+    )
+    assert query_threads(2) == 2
+    assert query_threads(8) == 1
+    pools = []
+    original = host_actions._QueryWorkers
+
+    def track(n):
+        pools.append(original(n))
+        return pools[-1]
+
+    monkeypatch.setattr(host_actions, "_QueryWorkers", track)
+
+    def run(self, coords, weights):
+        return np.zeros((8, 8, 8), np.float32)
+
+    monkeypatch.setattr(DensityFlow, "run", run)
+    monkeypatch.setattr(DensityFlow, "dump", lambda *a: None)
+    group = {k: v for k, v in _channels().items() if k in ("element", "carbon")}
+    _pipeline(group, threads=2).run()
+    assert len(pools) == 2
+    assert all(pool.closed for pool in pools)
+
+
+def test_failed_window_closes_helpers(monkeypatch):
+    from nearl import host_actions
+    from nearl._shared import query_window
+
+    monkeypatch.setenv("NEARL_QUERY_THREADS", "2")
+    monkeypatch.setattr("os.sched_getaffinity", lambda pid: {0, 1}, raising=False)
+    traj = _Trajectory("a", "a")
+    channels = _channels()
+    _pipeline(channels)
+    group = list(channels.values())[:2]
+    for f in group:
+        f.cache(traj)
+    pool = host_actions._QueryWorkers(2)
+    monkeypatch.setattr(host_actions, "_QueryWorkers", lambda n: pool)
+
+    def fail(*args):
+        raise RuntimeError("batch failed")
+
+    monkeypatch.setattr(group[0], "_warn_counts", fail)
+    with pytest.raises(RuntimeError, match="batch failed") as raised:
+        list(query_window(group, traj.top, traj.xyz, FOCI))
+    assert raised.traceback and pool.closed
+
+
+def test_worker_exceptions_and_reuse(tmp_path):
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    compiler = shutil.which("g++")
+    if compiler is None:
+        pytest.skip("native worker test requires g++")
+    here = Path(__file__).parent
+    binary = tmp_path / "query_workers"
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-pthread",
+            "-I",
+            here.parent / "src",
+            here / "query_workers.cpp",
+            "-o",
+            binary,
+        ],
+        check=True,
+    )
+    subprocess.run([binary], check=True, timeout=30)

@@ -38,8 +38,8 @@ all_actions: voxelize marching_observers
 		# python3 /MieT5/Nearl/src/test_actions.py
 
 # CUDA-free on purpose: every feature needs these, not just GPU ones.
-host_actions: host_actions.cpp
-		$(CC) $(PYFLAGS) -O3 -std=c++17 -shared -fPIC -o host_actions.so host_actions.cpp
+host_actions: host_actions.cpp query_workers.h
+		$(CC) $(PYFLAGS) -O3 -std=c++17 -shared -fPIC -pthread -o host_actions.so host_actions.cpp
 
 test_gpu: testgpu_template.cu
 		$(NVCC) $(NVCCFLAGS) -o a.out testgpu_template.cu

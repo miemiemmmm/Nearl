@@ -2,13 +2,14 @@ import contextlib
 import copy
 import json
 import logging
+import os
 import threading
 import time
 
 import numpy as np
 
 from . import config, constants, features, log, utils
-from ._shared import window_rows
+from ._shared import QueryTeam, query_threads, window_rows
 from .pipeline import (
     _ERROR,
     _SENTINEL,
@@ -661,6 +662,9 @@ class Featurizer:
         thread, or a feature whose ``cache`` calls a kernel, would race on the
         shared device buffers.
         """
+        lanes = 1
+        if os.getenv("NEARL_SHARED_QUERY") == "1":
+            lanes = query_threads(min(self.TRAJECTORYNUMBER, self._producer_threads))
         # Reset the GPU busy-time accumulator for this run.
         features.Feature.gpu_busy_seconds = 0.0
 
@@ -673,7 +677,7 @@ class Featurizer:
             producers = [
                 threading.Thread(
                     target=self._produce_tasks,
-                    args=(buffer,),
+                    args=(buffer, lanes),
                     name="nearl-cpu-producer",
                     daemon=True,
                 )
@@ -693,7 +697,7 @@ class Featurizer:
                 producers.append(
                     threading.Thread(
                         target=self._produce_worker,
-                        args=(worker, buffer, indices),
+                        args=(worker, buffer, indices, lanes),
                         name=f"nearl-cpu-producer-{wid}",
                         daemon=True,
                     )
@@ -835,7 +839,7 @@ class Featurizer:
         buffer.close()
 
     @annotate("Featurizer.produce", category="io")
-    def _produce_tasks(self, buffer):
+    def _produce_tasks(self, buffer, lanes=1):
         """
         Background CPU producer (single-producer schedule): run all CPU
         preprocessing and feed GPU tasks to the buffer.
@@ -854,6 +858,7 @@ class Featurizer:
           single end-of-stream sentinel is enqueued) once every task has been
           produced.
         """
+        team = QueryTeam(lanes)
         try:
             for tid in range(self.TRAJECTORYNUMBER):
                 # Attach the trajectory and compute its frame slices
@@ -892,7 +897,11 @@ class Featurizer:
                     frames = self.traj.xyz[self.FRAMESLICES[bid]]
                     if self.FOCALNUMBER > 0:
                         for row in window_rows(
-                            self.FEATURESPACE, self.top, frames, self.FOCALPOINTS[bid]
+                            self.FEATURESPACE,
+                            self.top,
+                            frames,
+                            self.FOCALPOINTS[bid],
+                            team=team,
                         ):
                             for feat, queried in zip(self.FEATURESPACE, row):
                                 buffer.put((feat, queried))
@@ -923,11 +932,12 @@ class Featurizer:
             with contextlib.suppress(PipelineCancelled):
                 buffer.put((_ERROR, exc))
         finally:
+            team.close()
             # No coordinator here, so the producer closes the buffer itself.
             buffer.close()
 
     @annotate("Featurizer.produce_worker", category="io")
-    def _produce_worker(self, worker, buffer, traj_indices):
+    def _produce_worker(self, worker, buffer, traj_indices, lanes=1):
         """
         Background CPU producer (multi-producer schedule): run all CPU
         preprocessing for a disjoint subset of trajectories and feed GPU tasks
@@ -948,6 +958,7 @@ class Featurizer:
         traj_indices : np.ndarray
           The indices of the trajectories this worker should process.
         """
+        team = QueryTeam(lanes)
         try:
             for tid in traj_indices:
                 tid = int(tid)
@@ -992,6 +1003,7 @@ class Featurizer:
                             frames,
                             worker.FOCALPOINTS[bid],
                             consumers=self.FEATURESPACE,
+                            team=team,
                         ):
                             # Keep samples atomic across producers.
                             bundle = list(zip(self.FEATURESPACE, row))
@@ -1024,6 +1036,8 @@ class Featurizer:
         except Exception as exc:  # pragma: no cover - surfaced on the main thread
             with contextlib.suppress(PipelineCancelled):
                 buffer.put((_ERROR, exc))
+        finally:
+            team.close()
         # No buffer.close() here: the coordinator enqueues the sentinel after
         # joining every producer.
 

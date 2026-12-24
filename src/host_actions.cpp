@@ -1,10 +1,13 @@
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <vector>
 #include <unordered_set>
 
 #include "pybind11/numpy.h"
 #include "pybind11/pybind11.h"
+#include "query_workers.h"
 
 namespace py = pybind11;
 
@@ -187,8 +190,8 @@ py::tuple do_batched_gather(DoubleInput frame_coords, BoolInput mask, FloatInput
 // used by crop_mask and batched_gather. Each observer owns its output.
 using Residues = py::array_t<py::ssize_t, py::array::c_style | py::array::forcecast>;
 py::list query_observers(DoubleInput frames, FloatInput boxes, BoolInput selected,
-                         Residues residues, bool byres, FloatInput columns, int cap,
-                         float sentinel) {
+                         Residues residues, bool byres, FloatInput columns, int cap, float sentinel,
+                         QueryWorkers *workers) {
   using Index = py::ssize_t;
   auto xyz = frames.unchecked<3>();
   auto box = boxes.unchecked<3>();
@@ -200,71 +203,113 @@ py::list query_observers(DoubleInput frames, FloatInput boxes, BoolInput selecte
       ids.shape(0) != na || props.shape(1) != na || nc == 0 || cap < 0)
     throw py::value_error("Inconsistent observer geometry, atom columns or cap");
 
+  // Each (observer, frame) owns its atom list, including any residue expansion.
+  // Partition contiguous ranges, preserving the original scan order within a frame.
+  const Index observers = box.shape(0);
+  if (nf && observers > std::numeric_limits<Index>::max() / nf)
+    throw py::value_error("Too many observer frames");
+  struct Selection {
+    std::vector<Index> atoms;
+    Index count = 0;
+  };
+  std::vector<Selection> selections(nf * observers);
+  auto parallel = [&](auto fn) {
+    py::gil_scoped_release release;
+    auto work = [&](size_t lane, size_t lanes) {
+      const auto chunk = selections.size() / lanes;
+      const auto extra = selections.size() % lanes;
+      const auto first = lane * chunk + std::min(lane, extra);
+      const auto last = first + chunk + (lane < extra);
+      std::unordered_set<Index> hit;
+      for (size_t i = first; i < last; ++i)
+        fn(i / nf, i % nf, selections[i], hit);
+    };
+    if (workers)
+      workers->run(work);
+    else
+      work(0, 1);
+  };
+
+  parallel([&](Index o, Index f, Selection &sel, auto &hit) {
+    auto append = [&](Index a) {
+      if (sel.count++ < cap)
+        sel.atoms.push_back(a);
+    };
+    hit.clear();
+    const double lo_x = box(o, 0, 0), lo_y = box(o, 0, 1), lo_z = box(o, 0, 2);
+    const double hi_x = box(o, 1, 0), hi_y = box(o, 1, 1), hi_z = box(o, 1, 2);
+    if (!na)
+      return;
+    const bool *mask = keep.data(0);
+    const double *points = xyz.data(f, 0, 0);
+    for (Index a = 0; a < na; ++a) {
+      if (!mask[a])
+        continue;
+      const double x = points[3 * a], y = points[3 * a + 1], z = points[3 * a + 2];
+      if (x > lo_x && x < hi_x && y > lo_y && y < hi_y && z > lo_z && z < hi_z) {
+        if (byres)
+          hit.insert(ids(a));
+        else
+          append(a);
+      }
+    }
+    if (byres)
+      for (Index a = 0; a < na; ++a)
+        if (hit.count(ids(a)))
+          append(a);
+  });
+
+  // Allocate exact, independently owned arrays under the GIL. Workers borrow
+  // only data pointers until the packing barrier, never Python objects.
+  struct Output {
+    Index width;
+    float *coords, *weights;
+  };
   py::list result;
-  for (Index o = 0; o < box.shape(0); ++o) {
-    std::vector<Index> atoms, offsets{0};
+  std::vector<Output> outputs;
+  for (Index o = 0; o < observers; ++o) {
     Index width = 0;
     py::array_t<Index> counts(nf);
     auto raw = counts.mutable_unchecked<1>();
-    {
-      py::gil_scoped_release release;
-      std::unordered_set<Index> hit;
-      for (Index f = 0; f < nf; ++f) {
-        hit.clear();
-        Index count = 0;
-        auto append = [&](Index a) {
-          if (count++ < cap)
-            atoms.push_back(a);
-        };
-        for (Index a = 0; a < na; ++a) {
-          if (!keep(a))
-            continue;
-          const double x = xyz(f, a, 0), y = xyz(f, a, 1), z = xyz(f, a, 2);
-          if (x > box(o, 0, 0) && x < box(o, 1, 0) && y > box(o, 0, 1) && y < box(o, 1, 1) &&
-              z > box(o, 0, 2) && z < box(o, 1, 2)) {
-            if (byres)
-              hit.insert(ids(a));
-            else
-              append(a);
-          }
-        }
-        // Selection applies to the seeds, never to the expanded residue.
-        if (byres)
-          for (Index a = 0; a < na; ++a)
-            if (hit.count(ids(a)))
-              append(a);
-        raw(f) = count;
-        width = std::max(width, std::min<Index>(count, cap));
-        offsets.push_back(atoms.size());
-      }
+    for (Index f = 0; f < nf; ++f) {
+      const auto &sel = selections[o * nf + f];
+      raw(f) = sel.count;
+      width = std::max(width, static_cast<Index>(sel.atoms.size()));
     }
-
     py::array_t<float> coords({nf, width, Index(3)});
     py::array_t<float> weights({nc, nf, width});
-    auto out = coords.mutable_unchecked<3>();
-    auto w = weights.mutable_unchecked<3>();
-    {
-      py::gil_scoped_release release;
-      for (Index f = 0; f < nf; ++f) {
-        for (Index j = 0; j < width; ++j) {
-          const bool valid = j < offsets[f + 1] - offsets[f];
-          const Index a = valid ? atoms[offsets[f] + j] : 0;
-          for (Index d = 0; d < 3; ++d)
-            out(f, j, d) = valid ? static_cast<float>(xyz(f, a, d)) + box(o, 2, d) : sentinel;
-          for (Index c = 0; c < nc; ++c)
-            w(c, f, j) = valid ? props(c, a) : 0.f;
-        }
-      }
-    }
+    outputs.push_back({width, coords.mutable_data(), weights.mutable_data()});
     result.append(py::make_tuple(coords, weights, counts));
   }
+  parallel([&](Index o, Index f, const Selection &sel, auto &) {
+    const auto &out = outputs[o];
+    for (Index j = 0; j < out.width; ++j) {
+      const bool valid = j < static_cast<Index>(sel.atoms.size());
+      const Index a = valid ? sel.atoms[j] : 0;
+      for (Index d = 0; d < 3; ++d)
+        out.coords[(f * out.width + j) * 3 + d] =
+            valid ? static_cast<float>(xyz(f, a, d)) + box(o, 2, d) : sentinel;
+      for (Index c = 0; c < nc; ++c)
+        out.weights[(c * nf + f) * out.width + j] = valid ? props(c, a) : 0.f;
+    }
+  });
   return result;
 }
 
 } // namespace
 
 PYBIND11_MODULE(host_actions, m) {
-  m.def("query_observers", &query_observers);
+  py::class_<QueryWorkers>(m, "_QueryWorkers")
+      .def(py::init([](int count) {
+        py::gil_scoped_release release;
+        return std::make_unique<QueryWorkers>(count);
+      }))
+      .def("close", &QueryWorkers::close, py::call_guard<py::gil_scoped_release>())
+      .def_property_readonly("closed", &QueryWorkers::closed)
+      .def_property_readonly("size", &QueryWorkers::size);
+  m.def("query_observers", &query_observers, py::arg("frames"), py::arg("boxes"),
+        py::arg("selected"), py::arg("residues"), py::arg("byres"), py::arg("columns"),
+        py::arg("cap"), py::arg("sentinel"), py::arg("workers") = nullptr);
   m.def("crop_mask", &do_crop_mask, py::arg("points"), py::arg("lower"), py::arg("upper"),
         "Boolean mask of which atoms fall inside an axis-aligned box");
   m.def("gather_translate", &do_gather_translate, py::arg("points"), py::arg("mask"),
