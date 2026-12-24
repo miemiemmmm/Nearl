@@ -91,7 +91,7 @@ def wrapper_runner(func, args):
     return func(*args)
 
 
-@annotate("Featurizer.run_tasks", category="gpu")
+@annotate("Featurizer.run_tasks", category="compute")
 def _run_prepared_tasks(featurizer, tasks, feature_map):
     """Prepare one input ahead while the previous CUDA action is in flight."""
     from .features import DensityFlow, Feature, MarchingObservers
@@ -723,7 +723,7 @@ class Featurizer:
                     # Single item: one ``(feature, queried)`` GPU task.
                     feature, queried = item
                     # Launch the GPU kernel on the main process
-                    with nvtx_range("feature.run", category="gpu"):
+                    with nvtx_range("feature.run", category="compute"):
                         result = feature.run(*queried)
                     # Hand the result to the background writer (async HDF5 dump)
                     writer.submit(feature, result)
@@ -731,21 +731,25 @@ class Featurizer:
                     # Sample bundle: one GPU task per feature, in feature order;
                     # keeps output datasets row-aligned across producers.
                     for feature, queried in item:
-                        with nvtx_range("feature.run", category="gpu"):
+                        with nvtx_range("feature.run", category="compute"):
                             result = feature.run(*queried)
                         writer.submit(feature, result)
         finally:
             # Cancel first: a producer parked in put() on a full buffer would
             # hang the join below.
             buffer.cancel()
-            for producer in producers:
-                producer.join()
-            if coordinator is not None:
-                coordinator.join()
-            writer.close()
-            # Close any persistent HDF5 file handles held by the features
-            for feat in self.FEATURESPACE:
-                feat.close()
+            with nvtx_range("producers.join", category="wait"):
+                for producer in producers:
+                    producer.join()
+                if coordinator is not None:
+                    coordinator.join()
+            try:
+                with nvtx_range("writer.close", category="wait"):
+                    writer.close()
+            finally:
+                with nvtx_range("features.close", category="io"):
+                    for feat in self.FEATURESPACE:
+                        feat.close()
 
         log(f"{self.classname}: All trajectories and tasks are finished. \n")
 

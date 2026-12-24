@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import warnings
 from functools import lru_cache
 
 DOMAIN = "nearl"
@@ -12,6 +13,8 @@ CATEGORY_COLORS = {
     "cache": "red",  # per-trajectory atom property caching (RDKit/OpenBabel)
     "focus": "yellow",  # focal point parsing
     "query": "green",  # coordinate cropping/padding on the host
+    "wait": "cyan",  # queue operations and thread synchronization
+    "compute": "gray",  # generic features can use either CPU or GPU
     "gpu": "blue",  # dispatch of and waiting for the CUDA actions
     "dump": "purple",  # HDF5 append
 }
@@ -21,7 +24,11 @@ if os.environ.get("NEARL_NVTX") == "1":
     try:
         import nvtx
     except ImportError:
-        pass
+        warnings.warn(
+            "NEARL_NVTX=1 requested but nvtx is missing. Install nearl[profiling].",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     else:
         NVTX_AVAILABLE = nvtx.enabled()
 
