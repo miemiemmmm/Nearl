@@ -589,21 +589,29 @@ def append_hdf_data(hdffile, key, data, dtype, maxshape, **kwargs):
     borrowed = isinstance(hdffile, h5py.File)
     hdf = hdffile if borrowed else h5py.File(hdffile, "a")
     try:
-        if key in hdf:
-            dset = hdf[key]
-            current_shape = dset.shape
-            # Calculate the new shape after appending the new data
-            new_shape = (current_shape[0] + data.shape[0], *current_shape[1:])
-            dset.resize(new_shape)
-            dset[current_shape[0] : new_shape[0]] = data
-        else:
+        _append_dataset(hdf, key, data, dtype, maxshape, None, **kwargs)
+    finally:
+        if not borrowed:
+            hdf.close()
+
+
+def _append_dataset(hdf, key, data, dtype, maxshape, cached, /, **kwargs):
+    """Return only datasets created by this writer, never borrowed links."""
+    dset = cached
+    if dset is None:
+        if key not in hdf:
             dset = hdf.create_dataset(
                 key, data.shape, dtype=dtype, maxshape=maxshape, **kwargs
             )
             dset[:] = data
-    finally:
-        if not borrowed:
-            hdf.close()
+            return dset
+        dset = hdf[key]
+    # Other channels can append to the same key between calls.
+    start = dset.shape[0]
+    stop = start + data.shape[0]
+    dset.resize(stop, axis=0)
+    dset[start:stop] = data
+    return cached
 
 
 def update_hdf_data(hdffile, dataset_name: str, data: np.ndarray, hdf_slice, **kwargs):
