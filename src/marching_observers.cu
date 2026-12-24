@@ -553,9 +553,9 @@ marching_observer_global(float *mobs_ret, const float *coord_frame, const float 
   float *frame_output = mobs_ret + static_cast<size_t>(frame_idx) * grid_size;
 
   // Get the coordinate of the grid point (Observer) in real space
-  float coord[3] = {static_cast<float>(index / (dims.x * dims.y)) * spacing,
-                    static_cast<float>((index / dims.x) % dims.y) * spacing,
-                    static_cast<float>(index % dims.x) * spacing};
+  float coord[3] = {static_cast<float>(index / (dims.y * dims.z)) * spacing,
+                    static_cast<float>((index / dims.z) % dims.y) * spacing,
+                    static_cast<float>(index % dims.z) * spacing};
 
   frame_output[index] = make_observation_device<TypeObs>(coord, cells, weight_frame, cutoff);
 }

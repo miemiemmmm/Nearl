@@ -75,7 +75,11 @@ __all__ = [
 @annotate("cuda.frame_voxelize", category="gpu")
 def frame_voxelize(coords, weights, grid_dims, spacing, cutoff, sigma):
     """
-    Voxelize a set of coordinates and weights (Single frame version of the density flow method)
+    Voxelize a single frame on a grid with axes (x, y, z).
+
+    Grid index i samples coordinate i * spacing. This function takes grid-local
+    coordinates. To center on a focus, pass coords - focus + (np.asarray(grid_dims)
+    - 1) * spacing / 2. Feature.query already applies this offset.
 
     Parameters
     ----------

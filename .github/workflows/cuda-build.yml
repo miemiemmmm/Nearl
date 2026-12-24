@@ -9,9 +9,10 @@ name: CUDA build
     branches: ["main"]
   pull_request:
 
+# CUDA 12.6 requires libxml2.so.2, missing on the Ubuntu 26.04 runner.
 jobs:
   compile:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -31,7 +32,7 @@ jobs:
       - name: Install build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ python3-dev
+          sudo apt-get install -y g++ python3-dev libxml2
           pip install pybind11
 
       - uses: Jimver/cuda-toolkit@v0.2.36
@@ -46,7 +47,7 @@ jobs:
           cuobjdump --list-elf voxelize.o | grep -q "${{ matrix.arch }}"
 
   install:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: compile
     steps:
       - uses: actions/checkout@v4
@@ -58,7 +59,7 @@ jobs:
       - name: Install build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ python3-dev
+          sudo apt-get install -y g++ python3-dev libxml2
           pip install pybind11 setuptools wheel
 
       - uses: Jimver/cuda-toolkit@v0.2.36
