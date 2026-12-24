@@ -4,7 +4,10 @@ Run from the checkout with PYTHONPATH=. and the local extensions built.
 The default host probe includes a cold cache pass, a second warm cache pass,
 and one timed query pass. Use --pipeline for a separate Featurizer.run() to
 uncompressed HDF5 including loading and configuration. Each repetition gets
-new trajectory objects. Filesystem caches are not flushed. Example commands:
+new trajectory objects. Filesystem caches are not flushed. Inputs retain
+their original dtype by default. Also run --float64 to model pytraj's native
+coordinate buffers without implicit casts in the query. On revisions with
+shared queries, set NEARL_SHARED_QUERY=1 to opt in for both modes. Examples:
 
     python benchmarks/multichannel.py --channels 8 --output host.json
     python benchmarks/multichannel.py --dusk /path/to/system --pipeline
@@ -17,6 +20,7 @@ warm-up. Do not add overlapping NVTX ranges or infer kernel time from run().
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import logging
@@ -76,7 +80,7 @@ def synthetic():
 
 
 @annotate("benchmark.load", category="io")
-def load(dusk, limit):
+def load(dusk, limit, float64=False):
     if dusk:
         top = pt.load_topology(str(dusk / "top.prmtop"))
         with (
@@ -91,6 +95,8 @@ def load(dusk, limit):
         raise ValueError(
             "Expected frames matched to the topology and at least one site"
         )
+    if float64:
+        xyz = np.ascontiguousarray(xyz, dtype=np.float64)
     name = str(dusk or "synthetic")
     traj = SimpleNamespace(
         identity=name,
@@ -105,15 +111,46 @@ def load(dusk, limit):
 
 
 def query(features, traj, centers):
+    if os.getenv("NEARL_SHARED_QUERY") == "1":
+        from nearl._shared import window_rows
+
+        for row in window_rows(features, traj.top, traj.xyz, centers):
+            for _ in row:
+                pass  # Singletons may fall back to lazy generators.
+        return
     for center in centers:
         for feature in features:
             feature.query(traj.top, traj.xyz, center)
 
 
+def checked_run(engine):
+    # Feature.dump replaces NaNs with zeros. Record the warning on the writer
+    # thread and raise on the main thread once the pipeline has shut down.
+    replaced = False
+
+    def detect(record):
+        nonlocal replaced
+        if (
+            record.levelno >= logging.WARNING
+            and "NaN values in the result array" in record.getMessage()
+        ):
+            replaced = True
+        return True
+
+    logger = logging.getLogger("nearl.features")
+    logger.addFilter(detect)
+    try:
+        engine.run()
+    finally:
+        logger.removeFilter(detect)
+    if replaced:
+        raise ValueError("NaN values replaced before HDF5 output")
+
+
 def measure(args, outfile):
     Feature._topology_cache.clear()
     start = clock()
-    traj, centers = load(args.dusk, args.sites)
+    traj, centers = load(args.dusk, args.sites, getattr(args, "float64", False))
     row = {"load_s": clock() - start}
     engine = Featurizer(
         dict(
@@ -138,7 +175,7 @@ def measure(args, outfile):
                 [(traj,)], trajtype=lambda t, **kw: t, trajids=[traj.identity]
             )
         )
-        engine.run()
+        checked_run(engine)
         row["pipeline_s"] = elapsed = clock() - start
         row["output_bytes"] = outfile.stat().st_size
         with h5py.File(outfile, "r") as data:
@@ -155,13 +192,15 @@ def measure(args, outfile):
     else:
         for label in ("cold_cache_s", "warm_cache_s"):
             tick = clock()
-            for feature in features:
-                feature.cache(traj)
+            with getattr(Feature, "_cache_scope", contextlib.nullcontext)():
+                for feature in features:
+                    feature.cache(traj)
             row[label] = clock() - tick
         tick = clock()
         query(features, traj, centers)
         row["query_s"] = elapsed = clock() - tick
     row.update(
+        coordinate_dtype=str(traj.xyz.dtype),
         atoms=traj.n_atoms,
         frames=traj.n_frames,
         observers=len(centers),
@@ -193,10 +232,24 @@ def main():
     parser.add_argument("--sites", type=int, help="limit the number of fixed observers")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--pipeline", action="store_true")
+    parser.add_argument(
+        "--float64",
+        action="store_true",
+        help="use contiguous float64 coordinates as in pytraj",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if min(args.dims, args.repeats, args.sites if args.sites is not None else 1) < 1:
         parser.error("dimensions, repeats and sites must be positive")
+    if args.output and (args.output.exists() or args.output.is_symlink()):
+        parser.error(f"Choose a fresh output path. Refusing to overwrite {args.output}")
+    if os.getenv("NEARL_SHARED_QUERY") == "1":
+        try:
+            from nearl._shared import window_rows  # noqa: F401
+        except ImportError:
+            parser.error(
+                "NEARL_SHARED_QUERY=1 requires a checkout with shared query support"
+            )
     modules = [host_actions]
     if args.pipeline:
         from nearl import all_actions
@@ -208,6 +261,8 @@ def main():
         rows = [measure(args, root / "sample.h5") for _ in range(args.repeats)]
     summary = {}
     for key in rows[0]:
+        if key == "coordinate_dtype":
+            continue
         values = [r[key] for r in rows]
         midpoint = median(values)
         summary[key] = dict(
@@ -216,6 +271,7 @@ def main():
     report = dict(
         args=vars(args),
         channels=PROPERTIES[: args.channels],
+        coordinate_dtype=rows[0]["coordinate_dtype"],
         samples=rows,
         summary=summary,
         throughput_basis="pipeline_s" if args.pipeline else "query_s",
@@ -236,12 +292,14 @@ def main():
             k: os.getenv(k)
             for k in (
                 "NEARL_NVTX",
+                "NEARL_SHARED_QUERY",
                 "OMP_NUM_THREADS",
                 "OPENBLAS_NUM_THREADS",
                 "MKL_NUM_THREADS",
             )
         },
         commit=command("git", "rev-parse", "HEAD"),
+        tracked_changes=command("git", "status", "--porcelain", "--untracked-files=no"),
         extensions={
             m.__name__: hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest()
             for m in modules
