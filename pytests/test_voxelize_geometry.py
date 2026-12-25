@@ -366,7 +366,8 @@ def test_clipped_box_strides(dims):
 
 @requires_extension
 @pytest.mark.parametrize("atoms", [0, 3])
-def test_density_channels_match_oracle_and_own_results(atoms):
+@pytest.mark.parametrize("cutoff", [1.5, 2.3])
+def test_density_channels_match_oracle_and_own_results(atoms, cutoff):
     from nearl import all_actions as cuda
 
     dims = (5, 6, 8)
@@ -378,7 +379,7 @@ def test_density_channels_match_oracle_and_own_results(atoms):
         np.float32,
     )[:, :atoms]
     weights = np.arange(3 * 2 * atoms, dtype=np.float32).reshape(3, 2 * atoms) - 5
-    args = (dims, 0.75, 2.3, 1.0, 1)
+    args = (dims, 0.75, cutoff, 1.0, 1)
     result = cuda._density_channels(xyz, weights, *args)
     cuda._density_channels(xyz, weights * 2, *args)
     for channel, values in enumerate(weights):
@@ -404,3 +405,24 @@ def test_eight_density_channels_do_not_share_median_scratch():
         assert rel_diff(np.median(grids, axis=0), result[channel]) < RTOL
     with pytest.raises(ValueError):
         cuda._density_channels(xyz, np.zeros((9, 30)), *args)
+
+
+@requires_extension
+@pytest.mark.parametrize("cutoff", [0.5, 1.5, 1.999, 2.0, 2.001, 3.5, 8.0])
+def test_normalization_across_warp_and_block_boundaries(cutoff):
+    """Cover sparse and dense cutoff boxes, including exact lattice hits."""
+    dims = (9, 7, 11)
+    coords = np.array(
+        [
+            [4, 3, 5],
+            [1.5, 2.5, 3.5],
+            [-0.25, 0, 0],
+            [8, 6, 10],
+            [PLACEHOLDER] * 3,
+            [0, 1, 2],
+        ],
+        dtype=np.float32,
+    )
+    weights = np.array([1, -0.75, 2, -1.5, 5, 0], dtype=np.float32)
+    args = coords, weights, dims, 1.0, cutoff, 0.875
+    assert rel_diff(oracle(*args), voxelize(*args)) < RTOL
