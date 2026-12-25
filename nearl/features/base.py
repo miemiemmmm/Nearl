@@ -1,7 +1,7 @@
 import logging
-import os
 import time
 from contextlib import contextmanager
+from importlib.util import find_spec
 from threading import get_ident
 from typing import ClassVar
 
@@ -17,6 +17,7 @@ from .. import (  # local modules   # local static methods/objects
     log,
     utils,
 )
+from .._defaults import enabled
 from .._feature_types import SUPPORTED_AGGREGATION
 from ..profiling import annotate, nvtx_range
 
@@ -27,6 +28,14 @@ from ..profiling import annotate, nvtx_range
 # - Add description of each features in the docstring
 
 logger = logging.getLogger(__package__)
+
+
+def _has_chem_extension():
+    # Avoid loading Open Babel for non-chemical features in ordinary installs.
+    try:
+        return find_spec("nearl.chem_actions") is not None
+    except ValueError:  # An injected module may not have an import spec.
+        return False
 
 
 # Hardcoded maps in dynamic feature preparation
@@ -419,7 +428,8 @@ class Feature:
             if (
                 scope is not None
                 and type(top) is pt.Topology
-                and os.getenv("NEARL_NATIVE_CHEM") == "1"
+                and enabled("NEARL_NATIVE_CHEM")
+                and _has_chem_extension()
             ):
                 # Import the Python binding before loading the optional
                 # bridge. Non-chemical channels must not require RDKit.
@@ -430,7 +440,11 @@ class Feature:
                 except ImportError:
                     pass
                 else:
-                    if chem_actions.version == ob.OBReleaseVersion():
+                    if (
+                        getattr(chem_actions, "version", None) == ob.OBReleaseVersion()
+                        and callable(getattr(chem_actions, "columns", None))
+                        and callable(getattr(chem_actions, "labels", None))
+                    ):
                         native = chem_actions
             if native is None:
                 atoms = list(top.atoms)

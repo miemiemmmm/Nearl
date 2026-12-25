@@ -128,7 +128,7 @@ def _isolate_cache(monkeypatch):
 
 
 @pytest.mark.parametrize("threads", [1, 2])
-@pytest.mark.parametrize("shared", ["0", "1"])
+@pytest.mark.parametrize("shared", ["0", "1", "auto"])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_multichannel_queries(monkeypatch, reverse, threads, shared):
     monkeypatch.setenv("NEARL_SHARED_QUERY", shared)
@@ -184,7 +184,7 @@ def test_empty_query_preserves_pending_sample():
 
 
 @pytest.mark.parametrize("threads", [1, 2])
-@pytest.mark.parametrize("shared", ["0", "1"])
+@pytest.mark.parametrize("shared", ["0", "1", "auto"])
 def test_multichannel_grids_match_independent_inputs(
     tmp_path, monkeypatch, threads, shared
 ):
@@ -509,10 +509,14 @@ def test_partial_producer_startup_joins_started_threads(monkeypatch, suffix):
 
 
 @pytest.mark.parametrize("threads", [1, 2])
-def test_density_batch_dispatch_and_fallback(monkeypatch, tmp_path, threads):
+@pytest.mark.parametrize("setting", [None, "auto", "1", "0"])
+def test_density_batch_dispatch_and_fallback(monkeypatch, tmp_path, threads, setting):
     cuda = pytest.importorskip("nearl.all_actions")
-    monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
-    monkeypatch.setenv("NEARL_BATCH_DENSITY", "1")
+    for key in ("NEARL_SHARED_QUERY", "NEARL_BATCH_DENSITY"):
+        if setting is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, setting)
     calls = []
     native = cuda._density_channels
 
@@ -537,7 +541,9 @@ def test_density_batch_dispatch_and_fallback(monkeypatch, tmp_path, threads):
                 np.testing.assert_allclose(
                     data[name][:], expected, atol=2e-6, rtol=1e-5
                 )
-        assert calls == ([] if mixed else [4] * len(list(_samples(("a",)))))
+        assert calls == (
+            [] if mixed or setting == "0" else [4] * len(list(_samples(("a",))))
+        )
         calls.clear()
 
 
@@ -950,3 +956,114 @@ def test_device_group_lifetime_and_hooks(monkeypatch):
     monkeypatch.setattr(commands, "density_flow_dlpack", intercepted)
     with pytest.raises(RuntimeError, match="DLPack command intercepted"):
         stream.run()
+
+
+@pytest.mark.parametrize("setting", [None, "auto", "1", "0"])
+def test_shared_defaults(monkeypatch, setting):
+    from nearl._execution import ExecutionPlan
+    from nearl._shared import window_rows
+
+    if setting is None:
+        monkeypatch.delenv("NEARL_SHARED_QUERY", raising=False)
+    else:
+        monkeypatch.setenv("NEARL_SHARED_QUERY", setting)
+    monkeypatch.setenv("NEARL_BATCH_DENSITY", "0")
+    traj = _Trajectory("a", "a")
+    channels = _channels()
+    _pipeline(channels)
+    group = list(channels.values())[:2]
+    for f in group:
+        f.cache(traj)
+    assert not ExecutionPlan(group * 2).ranges
+    for row in window_rows(group, traj.top, traj.xyz, FOCI):
+        first, second = row
+        assert (first[0] is second[0]) == (setting != "0")
+
+
+@pytest.mark.parametrize("setting", [None, "auto"])
+def test_automatic_query_budget(monkeypatch, setting):
+    from nearl._shared import query_threads
+
+    if setting is None:
+        monkeypatch.delenv("NEARL_QUERY_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("NEARL_QUERY_THREADS", setting)
+    monkeypatch.setattr(
+        "os.sched_getaffinity", lambda pid: set(range(8)), raising=False
+    )
+    assert query_threads() == 4
+    assert query_threads(4) == 2
+    assert query_threads(10) == 1
+
+
+def test_legacy_host_without_batch_support(monkeypatch):
+    from types import ModuleType
+
+    from nearl import commands
+    from nearl._shared import window_rows
+
+    traj = _Trajectory("a", "a")
+    channels = _channels()
+    _pipeline(channels)
+    group = list(channels.values())[:2]
+    for f in group:
+        f.cache(traj)
+    legacy = ModuleType("host_actions")
+    for name in vars(commands.host_actions):
+        if name not in ("_QueryWorkers", "query_observers"):
+            setattr(legacy, name, getattr(commands.host_actions, name))
+    monkeypatch.setattr(commands, "host_actions", legacy)
+    monkeypatch.delenv("NEARL_SHARED_QUERY", raising=False)
+    for row in window_rows(group, traj.top, traj.xyz, FOCI):
+        first, second = row
+        assert first[0] is not second[0]
+
+
+@pytest.mark.parametrize("hook", ["crop", "crop_mask", "batched_gather"])
+def test_query_helpers_keep_custom_behavior(monkeypatch, hook):
+    from nearl import commands
+    from nearl._shared import window_rows
+    from nearl.features import base
+
+    traj = _Trajectory("a", "a")
+    channels = _channels()
+    _pipeline(channels)
+    group = list(channels.values())[:2]
+    for f in group:
+        f.cache(traj)
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("custom helper")
+
+    monkeypatch.setattr(base if hook == "crop" else commands.host_actions, hook, stop)
+    with pytest.raises(RuntimeError, match="custom helper"):
+        list(next(window_rows(group, traj.top, traj.xyz, FOCI)))
+
+
+@pytest.mark.parametrize("hook", ["density_flow", "marching_observer", "_measure"])
+def test_command_hooks_cannot_mutate_siblings(monkeypatch, hook):
+    from nearl import commands
+
+    seen = []
+
+    def edit(coords, *args):
+        seen.append(coords.copy())
+        coords.fill(-777)
+        return np.zeros((8, 8, 8), np.float32)
+
+    if hook == "_measure":
+        monkeypatch.setattr(Feature, hook, lambda self, fn, *args: edit(*args))
+    else:
+        monkeypatch.setattr(commands, hook, edit)
+    cls = MarchingObservers if hook == "marching_observer" else DensityFlow
+    monkeypatch.setattr(cls, "dump", lambda *args: None)
+    group = {k: cls(weight_type="atomic_number", outkey=k) for k in ("a", "b")}
+    _pipeline(group, systems=("a",)).run()
+    assert seen and not any(np.any(x == -777) for x in seen)
+
+
+def test_single_channel_ignores_unused_worker_setting(monkeypatch):
+    monkeypatch.setenv("NEARL_QUERY_THREADS", "16")
+    monkeypatch.setattr(DensityFlow, "run", lambda *args: np.zeros((8, 8, 8)))
+    monkeypatch.setattr(DensityFlow, "dump", lambda *args: None)
+    _pipeline({"element": _channels()["element"]}, systems=("a",)).run()
