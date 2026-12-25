@@ -127,7 +127,9 @@ PyTorch CUDA batches
 
 Use DLPackWriter with a CUDA build of Nearl and CUDA-enabled PyTorch. Choose
 the device before creating the writer and Featurizer. Keep the same device
-and a single CUDA consumer throughout the run.
+and a single CUDA consumer throughout the run. Collect any deferred CUDA
+result before starting another command or closing the context. Overlapping
+commands raise RuntimeError before accessing shared buffers.
 
 .. code-block:: python
 

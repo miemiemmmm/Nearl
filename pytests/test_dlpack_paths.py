@@ -21,6 +21,8 @@ import gc
 import os
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -451,3 +453,98 @@ def test_contextless_density_oom_releases_inputs(channels):
         coords[:1], weights[0, :atoms], dims, 1.0, 2.0, 1.0, 1, out=out[0, 0]
     )
     assert torch.count_nonzero(out[0, 0]) == 0
+
+
+def _deferred_flow():
+    return commands.all_actions._dispatch_density_flow(
+        TRAJ, WEIGHTS_TRAJ, np.asarray(DIMS, dtype=np.int32), SPACING, CUTOFF, SIGMA, 1
+    )
+
+
+@pytest.mark.parametrize("operation", [*IDS, "group"])
+def test_pending_result_excludes_device_commands(device_context, operation):
+    # Finish GPU work without collecting the output. This checks ownership
+    # deterministically and avoids relying on the timing of an H2D transfer.
+    expected = CASES[3][1]()
+    grouped = operation == "group"
+    buffer = torch.full((4, 1, *DIMS) if grouped else DIMS, -7.0, device="cuda")
+    producer = LegacyProducer(buffer)
+    pending = _deferred_flow()
+    torch.cuda.synchronize()
+    try:
+        with pytest.raises(RuntimeError, match="previous CUDA result"):
+            if grouped:
+                commands.all_actions._density_channels_into(
+                    TRAJ,
+                    np.stack([WEIGHTS_TRAJ] * 4),
+                    np.asarray(DIMS, dtype=np.int32),
+                    SPACING,
+                    CUTOFF,
+                    SIGMA,
+                    1,
+                    producer,
+                    1,
+                    0,
+                )
+            else:
+                CASES[IDS.index(operation)][2](out=producer)
+        assert not producer.streams
+        assert torch.all(buffer == -7)
+    finally:
+        actual = pending.result()
+    assert_matches(expected, actual.reshape(DIMS))
+    # A cached result no longer owns the context.
+    assert_matches(expected, torch.from_dlpack(CASES[3][2]()))
+    np.testing.assert_array_equal(pending.result(), actual)
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_device_import_excludes_overlapping_calls_and_releases_on_error(
+    device_context, initialized
+):
+    if not initialized:
+        commands.finalize_context()
+    entered = threading.Event()
+    resume = threading.Event()
+
+    class PausedProducer:
+        def __dlpack_device__(self):
+            entered.set()
+            assert resume.wait(timeout=10)
+            raise ValueError("aborted import")
+
+        def __dlpack__(self, **kwargs):
+            raise AssertionError("unexpected export")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(CASES[3][2], out=PausedProducer())
+        try:
+            assert entered.wait(timeout=10)
+            if not initialized:
+                with pytest.raises(RuntimeError, match="CUDA"):
+                    commands.init_context()
+            for call in (_deferred_flow, CASES[0][2], commands.finalize_context):
+                with pytest.raises(RuntimeError, match="CUDA"):
+                    call()
+        finally:
+            resume.set()
+        with pytest.raises(ValueError, match="aborted import"):
+            future.result(timeout=10)
+    assert commands.context_valid() == initialized
+    assert_matches(CASES[3][1](), torch.from_dlpack(CASES[3][2]()))
+
+
+def test_abandoned_dispatch_releases_device_access(device_context):
+    pending = _deferred_flow()
+    del pending
+    gc.collect()
+    assert_matches(CASES[3][1](), torch.from_dlpack(CASES[3][2]()))
+
+
+def test_collect_on_another_thread_then_reuse_context(device_context):
+    expected = CASES[3][1]()
+    pending = _deferred_flow()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        actual = pool.submit(pending.result).result(timeout=10)
+    assert_matches(expected, actual.reshape(DIMS))
+    assert_matches(expected, torch.from_dlpack(CASES[3][2]()))

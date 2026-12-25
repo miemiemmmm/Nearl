@@ -20,6 +20,7 @@
 // a single consumer thread launches every kernel. A second consumer would need
 // its own context.
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <vector>
@@ -103,6 +104,36 @@ py::array_t<float> reference_voxelize(FloatInput coords, FloatInput weights, Int
   return ret;
 }
 
+// A deferred command can be collected or dropped on another Python thread.
+// Never block while holding the GIL: the owner may need it to finish a call.
+// This is separate from DeviceContext::pending(), which also controls whether
+// a kernel must synchronize before returning.
+std::atomic_flag context_busy = ATOMIC_FLAG_INIT;
+
+class ExclusiveAccess {
+public:
+  explicit ExclusiveAccess(std::atomic_flag &flag = context_busy,
+                           const char *message = "Collect the previous CUDA result before dispatch")
+      : flag_(&flag) {
+    if (flag_->test_and_set(std::memory_order_acquire))
+      throw std::runtime_error(message);
+  }
+  ExclusiveAccess(const ExclusiveAccess &) = delete;
+  ExclusiveAccess &operator=(const ExclusiveAccess &) = delete;
+  ExclusiveAccess(ExclusiveAccess &&other) noexcept : flag_(std::exchange(other.flag_, nullptr)) {}
+  ~ExclusiveAccess() { release(); }
+
+  void release() noexcept {
+    if (flag_) {
+      flag_->clear(std::memory_order_release);
+      flag_ = nullptr;
+    }
+  }
+
+private:
+  std::atomic_flag *flag_;
+};
+
 // The context owns one reusable pinned output buffer; collection copies it into NumPy memory.
 class CommandExecution {
 public:
@@ -124,8 +155,9 @@ public:
 
   // Transfer the pending call so the moved-from destructor cannot drain it.
   CommandExecution(CommandExecution &&other) noexcept
-      : ctx_(std::exchange(other.ctx_, nullptr)), active_(std::exchange(other.active_, false)),
-        reduce_(other.reduce_), output_data_(std::exchange(other.output_data_, nullptr)),
+      : access_(std::move(other.access_)), ctx_(std::exchange(other.ctx_, nullptr)),
+        active_(std::exchange(other.active_, false)), reduce_(other.reduce_),
+        output_data_(std::exchange(other.output_data_, nullptr)),
         output_count_(other.output_count_), value_(std::move(other.value_)) {}
 
   ~CommandExecution() {
@@ -134,6 +166,7 @@ public:
   }
   float *data() { return output_data_; }
   py::object result() {
+    ExclusiveAccess collection(collecting_, "CUDA result is already being collected");
     if (active_) {
       {
         // Release the GIL across the wait, not just across the launch. Since the
@@ -162,10 +195,14 @@ public:
         value_ = std::move(output);
       }
     }
+    // Keep ownership through the NumPy copy, even after end_call clears pending.
+    access_.release();
     return value_;
   }
 
 private:
+  ExclusiveAccess access_;
+  std::atomic_flag collecting_ = ATOMIC_FLAG_INIT;
   DeviceContext *ctx_ = nullptr;
   bool active_ = false;
   bool reduce_;
@@ -430,13 +467,23 @@ CommandExecution do_frame_observation(FloatInput coord_arr, FloatInput weight_ar
 } // namespace
 
 
-void do_init_context() { init_global_device_context(); }
+void do_init_context() {
+  if (global_device_context_valid())
+    return;
+  ExclusiveAccess access;
+  init_global_device_context();
+}
 
-void do_finalize_context() { finalize_global_device_context(); }
+void do_finalize_context() {
+  ExclusiveAccess access(context_busy,
+                         "Collect the pending CUDA result before finalizing the context");
+  finalize_global_device_context();
+}
 
 bool do_context_valid() { return global_device_context_valid(); }
 
 size_t do_buffer_capacity(const std::string &name) {
+  ExclusiveAccess access;
   auto *ctx = get_global_device_context();
   if (!ctx || !ctx->valid())
     return 0;
@@ -456,6 +503,7 @@ size_t do_buffer_capacity(const std::string &name) {
 }
 
 size_t do_host_buffer_capacity(const std::string &name) {
+  ExclusiveAccess access;
   auto *ctx = get_global_device_context();
   if (!ctx || !ctx->valid())
     return 0;
@@ -504,6 +552,8 @@ public:
   }
 
 private:
+  // Acquire before invoking any exporter callbacks, release after DLPack cleanup.
+  ExclusiveAccess access_;
   std::unique_ptr<nearl_dlpack::DeviceArray> allocated_;
   nearl_dlpack::ImportedTensor imported_;
   float *data_ = nullptr;
