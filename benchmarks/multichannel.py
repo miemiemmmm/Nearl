@@ -281,6 +281,7 @@ def main():
                 "NEARL_NVTX",
                 "NEARL_SHARED_QUERY",
                 "NEARL_QUERY_THREADS",
+                "NEARL_BATCH_DENSITY",
                 "OMP_NUM_THREADS",
                 "OPENBLAS_NUM_THREADS",
                 "MKL_NUM_THREADS",

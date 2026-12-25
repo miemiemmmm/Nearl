@@ -400,11 +400,14 @@ void voxelize_host(float *interpolated, const float *coord, const float *weight,
 void trajectory_voxelization_host(float *voxelize_dynamics, const float *coord, const float *weight,
                                   const int *dims, const float spacing, const int frame_nr,
                                   const int atom_nr, const float cutoff, const float sigma,
-                                  const int type_agg) {
+                                  const int type_agg, int channels) {
   check_frame_count(frame_nr);
   const unsigned int gridpoint_nr = dims[0] * dims[1] * dims[2];
   const unsigned int grid_size = (gridpoint_nr + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
+  const size_t stride = static_cast<size_t>(frame_nr) * atom_nr;
+  const size_t weight_count = stride * channels;
+  const size_t output_count = static_cast<size_t>(gridpoint_nr) * channels;
   DeviceContext *ctx = get_global_device_context();
   const bool use_ctx = ctx && ctx->valid();
   cudaStream_t stream = use_ctx ? ctx->stream() : 0;
@@ -417,40 +420,43 @@ void trajectory_voxelization_host(float *voxelize_dynamics, const float *coord, 
   if (use_ctx) {
     coord_gpu = ctx->get_buffer_f(static_cast<size_t>(frame_nr) * atom_nr * 3,
                                   static_cast<size_t>(BufferSlot::COORDS));
-    weight_gpu = ctx->get_buffer_f(static_cast<size_t>(frame_nr) * atom_nr,
-                                   static_cast<size_t>(BufferSlot::WEIGHTS));
-    tmp_voxel_gpu = ctx->get_buffer_f(gridpoint_nr, static_cast<size_t>(BufferSlot::TMP_GRID));
+    weight_gpu = ctx->get_buffer_f(weight_count, static_cast<size_t>(BufferSlot::WEIGHTS));
+    tmp_voxel_gpu = ctx->get_buffer_f(output_count, static_cast<size_t>(BufferSlot::TMP_GRID));
     voxelize_dynamics_gpu = ctx->get_buffer_f(static_cast<size_t>(frame_nr) * gridpoint_nr,
                                               static_cast<size_t>(BufferSlot::TRAJ_DYNAMICS));
   } else {
     CUDA_CHECK(cudaMalloc(&coord_gpu, frame_nr * atom_nr * 3 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&weight_gpu, frame_nr * atom_nr * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&tmp_voxel_gpu, gridpoint_nr * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&weight_gpu, weight_count * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&tmp_voxel_gpu, output_count * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&voxelize_dynamics_gpu, frame_nr * gridpoint_nr * sizeof(float)));
   }
 
   copy_h2d_async(ctx, coord_gpu, coord, frame_nr * atom_nr * 3 * sizeof(float), BufferSlot::COORDS,
                  stream);
-  copy_h2d_async(ctx, weight_gpu, weight, frame_nr * atom_nr * sizeof(float), BufferSlot::WEIGHTS,
+  copy_h2d_async(ctx, weight_gpu, weight, weight_count * sizeof(float), BufferSlot::WEIGHTS,
                  stream);
   int3 dims3 = make_int3(dims[0], dims[1], dims[2]);
-  CUDA_CHECK(cudaMemsetAsync(tmp_voxel_gpu, 0.0f, gridpoint_nr * sizeof(float), stream));
-  CUDA_CHECK(
-      cudaMemsetAsync(voxelize_dynamics_gpu, 0, frame_nr * gridpoint_nr * sizeof(float), stream));
+  // Reuse frame scratch in stream order. The reduced grids occupy disjoint
+  // slices so a single download completes the entire sample.
+  for (int c = 0; c < channels; ++c) {
+    auto *output = tmp_voxel_gpu + static_cast<size_t>(c) * gridpoint_nr;
+    CUDA_CHECK(
+        cudaMemsetAsync(voxelize_dynamics_gpu, 0, frame_nr * gridpoint_nr * sizeof(float), stream));
 
-  // Process every frame in one launch; blockIdx.y selects the frame.
-  if (atom_nr > 0)
-    frame_interp_global<<<dim3(atom_nr, frame_nr, 1), BLOCK_SIZE, BLOCK_SIZE * sizeof(float),
-                          stream>>>(coord_gpu, weight_gpu, voxelize_dynamics_gpu, dims3, spacing,
-                                    cutoff, sigma, atom_nr);
-  CUDA_CHECK_KERNEL();
+    // Process every frame in one launch; blockIdx.y selects the frame.
+    if (atom_nr > 0)
+      frame_interp_global<<<dim3(atom_nr, frame_nr, 1), BLOCK_SIZE, BLOCK_SIZE * sizeof(float),
+                            stream>>>(coord_gpu, weight_gpu + c * stride, voxelize_dynamics_gpu,
+                                      dims3, spacing, cutoff, sigma, atom_nr);
+    CUDA_CHECK_KERNEL();
 
-  // Aggregate the frames and copy the result to the host
-  CUDA_CHECK(cudaMemsetAsync(tmp_voxel_gpu, 0, gridpoint_nr * sizeof(float), stream));
-  gridwise_aggregation_global<<<grid_size, BLOCK_SIZE, 0, stream>>>(
-      voxelize_dynamics_gpu, tmp_voxel_gpu, frame_nr, gridpoint_nr, type_agg);
-  CUDA_CHECK_KERNEL();
-  CUDA_CHECK(cudaMemcpyAsync(voxelize_dynamics, tmp_voxel_gpu, gridpoint_nr * sizeof(float),
+    // Aggregate the frames and copy the result to the host
+    CUDA_CHECK(cudaMemsetAsync(output, 0, gridpoint_nr * sizeof(float), stream));
+    gridwise_aggregation_global<<<grid_size, BLOCK_SIZE, 0, stream>>>(
+        voxelize_dynamics_gpu, output, frame_nr, gridpoint_nr, type_agg);
+    CUDA_CHECK_KERNEL();
+  }
+  CUDA_CHECK(cudaMemcpyAsync(voxelize_dynamics, tmp_voxel_gpu, output_count * sizeof(float),
                              cudaMemcpyDeviceToHost, stream));
 
   if (use_ctx) {
