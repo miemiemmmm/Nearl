@@ -73,7 +73,7 @@ void *DeviceContext::get_buffer(size_t min_bytes, size_t slot) {
   if (slot >= NUM_SLOTS) {
     throw std::runtime_error("DeviceContext: buffer slot out of range");
   }
-  return resize_buffer(buffers_[slot], min_bytes, false);
+  return resize_buffer(slot, min_bytes, false);
 }
 
 size_t DeviceContext::buffer_capacity(size_t slot) const {
@@ -82,7 +82,8 @@ size_t DeviceContext::buffer_capacity(size_t slot) const {
   return buffers_[slot].capacity;
 }
 
-void *DeviceContext::resize_buffer(Buffer &buffer, size_t bytes, bool pinned) {
+void *DeviceContext::resize_buffer(size_t slot, size_t bytes, bool pinned) {
+  Buffer &buffer = pinned ? host_buffers_[slot] : buffers_[slot];
   bytes = std::max(bytes, size_t(1));
   if (buffer.capacity < bytes) {
     if (buffer.ptr) {
@@ -95,6 +96,14 @@ void *DeviceContext::resize_buffer(Buffer &buffer, size_t bytes, bool pinned) {
     size_t capacity = 1;
     while (capacity < bytes && capacity <= std::numeric_limits<size_t>::max() / 2)
       capacity *= 2;
+    // Trajectory scratch is proportional to frames * voxels. Above 32 MiB,
+    // use eight bins per doubling so a 33-frame grid need not reserve 64
+    // frames. Round down from the upper bound to avoid overflowing size_t.
+    if (!pinned && slot == static_cast<size_t>(BufferSlot::TRAJ_DYNAMICS) &&
+        capacity > (32u << 20) && capacity >= bytes) {
+      const size_t step = capacity / 16;
+      capacity -= (capacity - bytes) / step * step;
+    }
     capacity = std::max(capacity, bytes);
     if (pinned)
       CUDA_CHECK(cudaMallocHost(&buffer.ptr, capacity));
@@ -108,7 +117,7 @@ void *DeviceContext::resize_buffer(Buffer &buffer, size_t bytes, bool pinned) {
 void *DeviceContext::stage_input(const void *source, size_t bytes, size_t slot) {
   if (!initialized_ || slot >= NUM_SLOTS)
     throw std::runtime_error("Invalid pinned input buffer request");
-  void *destination = resize_buffer(host_buffers_[slot], bytes, true);
+  void *destination = resize_buffer(slot, bytes, true);
   if (bytes)
     std::memcpy(destination, source, bytes);
   return destination;
@@ -117,7 +126,7 @@ void *DeviceContext::stage_input(const void *source, size_t bytes, size_t slot) 
 void *DeviceContext::get_host_buffer(size_t min_bytes, size_t slot) {
   if (!initialized_ || slot >= NUM_SLOTS)
     throw std::runtime_error("Invalid pinned output buffer request");
-  return resize_buffer(host_buffers_[slot], min_bytes, true);
+  return resize_buffer(slot, min_bytes, true);
 }
 
 size_t DeviceContext::host_buffer_capacity(size_t slot) const {
