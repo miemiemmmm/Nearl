@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <climits>
+#include <exception>
 #include <cmath>
 #include <vector>
 #include <iostream>
@@ -539,6 +540,16 @@ public:
     cudaStream_t stream = (ctx && ctx->valid()) ? ctx->stream() : nullptr;
     imported_ = nearl_dlpack::import_output(out, stream, dims, device);
     data_ = imported_.data();
+  }
+
+  ~GridDestination() noexcept {
+    // Successful device commands synchronize themselves. On a failed launch
+    // or copy, drain any earlier work before the output and lease are released.
+    if (std::uncaught_exceptions() > 0) {
+      auto *ctx = get_global_device_context();
+      py::gil_scoped_release release;
+      (void)cudaStreamSynchronize(ctx && ctx->valid() ? ctx->stream() : nullptr);
+    }
   }
 
   float *data() const { return data_; }

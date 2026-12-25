@@ -339,13 +339,7 @@ using ScratchBuffer = std::unique_ptr<float, FreeScratch>;
 
 float *allocate_scratch(ScratchBuffer &owner, size_t count) {
   float *ptr = nullptr;
-  const cudaError_t status = cudaMalloc(&ptr, count * sizeof(float));
-  if (status != cudaSuccess) {
-    // Surface this failure exactly once. Otherwise the next successful kernel
-    // launch sees the stale allocation error in CUDA_CHECK_KERNEL().
-    (void)cudaGetLastError();
-    nearl_cuda::check_failed(status, "cudaMalloc(&ptr, count * sizeof(float))", __FILE__, __LINE__);
-  }
+  CUDA_CHECK(cudaMalloc(&ptr, count * sizeof(float)));
   owner.reset(ptr);
   return ptr;
 }

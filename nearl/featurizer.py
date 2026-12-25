@@ -122,8 +122,13 @@ def _run_prepared_tasks(featurizer, tasks, feature_map):
                 DensityFlow.run,
                 MarchingObservers.run,
             )
-            # A custom feature may itself use CUDA during query().
-            if pending is not None and not async_feature:
+            # A custom query may launch CUDA even when run is inherited.
+            builtin_query = features._BUILTIN_PREPARED_QUERIES.get(type(feature))
+            if pending is not None and (
+                not async_feature
+                or builtin_query is None
+                or getattr(feature.query, "__func__", None) is not builtin_query
+            ):
                 collect, pending = pending, None
                 results.append(collect())
             with nvtx_range("query", category="query"):

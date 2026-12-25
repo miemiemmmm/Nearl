@@ -417,9 +417,10 @@ def test_invalid_type_leaves_output_untouched(obs, agg):
     reason="Requires an idle, dedicated CUDA device with at most 8 GiB",
 )
 @pytest.mark.parametrize("channels", [4, 1])
-def test_contextless_density_oom_releases_inputs(channels):
+@pytest.mark.parametrize("persistent", [False, True])
+def test_density_oom_recovery(channels, persistent, device_context):
     """Run on a dedicated GPU because mem_get_info measures the entire device."""
-    if commands.context_valid():
+    if not persistent:
         commands.finalize_context()
     frames, atoms = 32767, 16
     dims = np.array([32, 32, 64], dtype=np.int32)
@@ -432,7 +433,7 @@ def test_contextless_density_oom_releases_inputs(channels):
     if total > 8192 * mib or not 256 * mib < free < scratch - 128 * mib:
         pytest.skip("Need space for the inputs but not the trajectory grid")
 
-    for _ in range(3):
+    for attempt in range(3):
         before = torch.cuda.mem_get_info()[0]
         with pytest.raises(RuntimeError, match="cudaErrorMemoryAllocation"):
             if channels == 1:
@@ -444,8 +445,9 @@ def test_contextless_density_oom_releases_inputs(channels):
                     coords, weights, dims, 1.0, 2.0, 1.0, 1, out, 1, 0
                 )
         after = torch.cuda.mem_get_info()[0]
-        print("Unreleased MiB", (before - after) / mib)
-        assert before - after < weights[0].nbytes
+        # A persistent context retains the first input allocation for reuse.
+        if not persistent or attempt > 0:
+            assert before - after < weights[0].nbytes
 
     # The same process and caller-owned output must still work after an OOM.
     weights.fill(0)
@@ -548,3 +550,23 @@ def test_collect_on_another_thread_then_reuse_context(device_context):
         actual = pool.submit(pending.result).result(timeout=10)
     assert_matches(expected, actual.reshape(DIMS))
     assert_matches(expected, torch.from_dlpack(CASES[3][2]()))
+
+
+def test_collect_before_custom_query_with_inherited_run(device_context):
+    from types import SimpleNamespace
+
+    from nearl.features import Feature
+    from nearl.featurizer import _run_prepared_tasks
+
+    class CustomQuery(Feature):
+        def query(self):
+            CASES[3][2]()
+            return COORDS, WEIGHTS_FRAME
+
+    feature = CustomQuery(dims=DIMS, spacing=SPACING, cutoff=CUTOFF, sigma=SIGMA)
+    tasks = [(feature, ()), (feature, ())]
+    results = _run_prepared_tasks(
+        SimpleNamespace(FRAMESLICES=[slice(None)]), tasks, [(0, 0)] * 2
+    )
+    for result in results:
+        assert_matches(CASES[0][1](), result)

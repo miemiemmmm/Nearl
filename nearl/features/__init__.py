@@ -273,6 +273,8 @@ _BUILTIN_CACHES = {
     if isinstance(cls, type) and issubclass(cls, Feature)
 }
 
+_BUILTIN_PREPARED_QUERIES = {cls: cls.query for cls in _BUILTIN_CACHES}
+
 
 def _can_share_topology(channels):
     if cache_properties is not _BUILTIN_CACHE_PROPERTIES:
