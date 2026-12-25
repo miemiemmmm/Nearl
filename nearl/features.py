@@ -450,11 +450,32 @@ class Feature:
             or cached[0] is not top
             or len(cached[1]) != top.n_atoms
         ):
-            atoms = list(top.atoms)
-            resids = np.array([i.resid for i in atoms], dtype=int)
-            atomic_numbers = np.array([i.atomic_number for i in atoms], dtype=int)
+            native = None
+            if (
+                scope is not None
+                and type(top) is pt.Topology
+                and os.getenv("NEARL_NATIVE_CHEM") == "1"
+            ):
+                # Import the Python binding before loading the optional
+                # bridge. Non-chemical channels must not require RDKit.
+                try:
+                    from openbabel import openbabel as ob
+
+                    from . import chem_actions
+                except ImportError:
+                    pass
+                else:
+                    if chem_actions.version == ob.OBReleaseVersion():
+                        native = chem_actions
+            if native is None:
+                atoms = list(top.atoms)
+                resids = np.array([i.resid for i in atoms], dtype=int)
+                atomic_numbers = np.array([i.atomic_number for i in atoms], dtype=int)
+            else:
+                resids, atomic_numbers = native.columns(top)
             if scope is not None:
                 scope["columns"] = (top, resids, atomic_numbers)
+                scope["native"] = native
         else:
             _, resids, atomic_numbers = cached
         self.resids = resids

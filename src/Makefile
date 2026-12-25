@@ -47,8 +47,12 @@ test_gpu: testgpu_template.cu
 clean: 
 		rm -f *.o *.so
 
-
-
-
-
-
+# Optional Linux build using the Python binding's own Open Babel installation.
+.PHONY: chem_actions
+chem_actions: chem_actions.cpp chem_build.py
+	@set -e; config="$$(python3 chem_build.py)"; \
+	root="$$(echo "$$config" | head -n1)"; abi="$$(echo "$$config" | tail -n1)"; \
+	echo "Open Babel root $$root, libstdc++ ABI $$abi"; \
+	$(CC) $(PYFLAGS) -O3 -std=c++17 -shared -fPIC -D_GLIBCXX_USE_CXX11_ABI=$$abi \
+	    -I"$$root/include/openbabel3" $< -o $@.so \
+	    -L"$$root/lib" -Wl,-rpath,"$$root/lib" -lopenbabel

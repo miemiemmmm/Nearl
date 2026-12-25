@@ -10,3 +10,4 @@ include src/dlpack.NOTICE
 
 include README.rst
 include LICENSE
+include src/chem_build.py

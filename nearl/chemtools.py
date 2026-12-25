@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import os
+from types import BuiltinFunctionType
 
 import numpy as np
 from openbabel import openbabel as ob
@@ -148,6 +149,98 @@ def traj_to_obmol(trajectory, frame_index=0):
     return mol
 
 
+_ORIGINAL_BUILD = _build_obmol
+_ORIGINAL_CONVERT = traj_to_obmol
+_NATIVE_METHODS = (
+    "IsAromatic",
+    "IsInRing",
+    "GetHyb",
+    "IsHbondDonor",
+    "IsHbondAcceptor",
+)
+
+
+_BINDING_CLASSES = (ob.OBMol, ob.OBAtom, ob.OBMolAtomIter)
+_BINDING_METHODS = (
+    (ob.OBAtom, (*_NATIVE_METHODS, "SetAtomicNum", "SetVector")),
+    (
+        ob.OBMol,
+        (
+            "BeginModify",
+            "NewAtom",
+            "AddBond",
+            "EndModify",
+            "SetDimension",
+            "PerceiveBondOrders",
+        ),
+    ),
+)
+
+
+def _standard_bindings():
+    if (
+        _build_obmol is not _ORIGINAL_BUILD
+        or traj_to_obmol is not _ORIGINAL_CONVERT
+        or (ob.OBMol, ob.OBAtom, ob.OBMolAtomIter) != _BINDING_CLASSES
+        or any(
+            getattr(cls, "__module__", None) != "openbabel.openbabel"
+            for cls in _BINDING_CLASSES
+        )
+    ):
+        return False
+
+    # A wrapper installed before import can copy SWIG metadata with functools.wraps.
+    # Check each built-in against its corresponding low-level entry point.
+    native = getattr(ob, "_openbabel", None)
+    for cls, names in _BINDING_METHODS:
+        for name in names:
+            method = getattr(cls, name, None)
+            if not isinstance(method, BuiltinFunctionType) or method != getattr(
+                native, f"{cls.__name__}_{name}", None
+            ):
+                return False
+    return True
+
+
+def _native_labels(trajectory, frame_index, key):
+    from threading import get_ident
+
+    from .features import Feature
+
+    scope = Feature._topology_cache.get(get_ident())
+    if not scope or scope.get("native") is None or not _standard_bindings():
+        return None
+    top, _, numbers = scope["columns"]
+    if (
+        top is not trajectory.top
+        or getattr(trajectory, _OBMOL_CACHE_ATTR, None) is not None
+    ):
+        return None
+    previous = scope.get("labels")
+    if previous is not None and previous[0] == key and previous[1] is top:
+        return previous[2]
+    if not len(numbers) or numbers.min() < 0 or numbers.max() > 118:
+        return None
+    bonds = getattr(top, "bond_indices", None)
+    if not isinstance(bonds, np.ndarray) or bonds.ndim != 2 or bonds.shape[1] != 2:
+        return None
+    coords = trajectory.xyz[frame_index]
+    if np.shape(coords) != (len(numbers), 3):
+        return None
+    if bonds.size and (
+        bonds.min() < 0
+        or bonds.max() >= len(numbers)
+        or np.any(bonds[:, 0] == bonds[:, 1])
+    ):
+        return None
+    rows = scope["native"].labels(numbers, coords, bonds)
+    labels = dict(zip(_NATIVE_METHODS, rows))
+    # Keep speculative columns private. Only requested properties enter
+    # the public trajectory cache, which can later see a mutable SWIG mol.
+    scope["labels"] = (key, top, labels)
+    return labels
+
+
 _LABEL_CACHE_ATTR = "_nearl_label_cache"
 
 
@@ -166,10 +259,17 @@ def _label_atoms(trajectory, method, frame_index=0):
     if cached is not None and cached[0] == key and method in cached[1]:
         return cached[1][method].copy()
 
-    mol = traj_to_obmol(trajectory, frame_index)
-    labels = np.array(
-        [getattr(atom, method)() for atom in ob.OBMolAtomIter(mol)], dtype=np.float32
-    )
+    native = None
+    if method in _NATIVE_METHODS and os.getenv("NEARL_NATIVE_CHEM") == "1":
+        native = _native_labels(trajectory, frame_index, key)
+    if native is None:
+        mol = traj_to_obmol(trajectory, frame_index)
+        labels = np.array(
+            [getattr(atom, method)() for atom in ob.OBMolAtomIter(mol)],
+            dtype=np.float32,
+        )
+    else:
+        labels = native[method].copy()
     if len(labels) != trajectory.top.n_atoms:
         raise ValueError(
             f"OpenBabel returned {len(labels)} atoms for a topology of "
