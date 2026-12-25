@@ -114,5 +114,10 @@ def test_report_records_query_threads(monkeypatch, tmp_path):
         "argv",
         [str(script), "--sites", "1", "--repeats", "1", "--output", str(output)],
     )
-    bench["main"]()
+    logger = logging.getLogger("nearl")
+    previous = logger.level
+    try:
+        bench["main"]()
+    finally:
+        logger.setLevel(previous)
     assert json.loads(output.read_text())["env"]["NEARL_QUERY_THREADS"] == "4"
