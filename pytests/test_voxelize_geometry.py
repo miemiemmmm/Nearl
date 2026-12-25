@@ -449,6 +449,30 @@ def test_large_cutoff_indexing(dims, coord, radius):
 
 
 @requires_extension
+@pytest.mark.parametrize("radius", [7.75, 8.0, 16.0, 32.0])
+def test_large_box_fractional_center_and_clipping(radius):
+    # Fractional centers cover even box widths. Integral centers and clipped
+    # scatter bounds exercise odd widths and partially filled final iterations.
+    dims = (35, 38, 40)
+    for center in [(15.5, 14.25, 16.75), (0, 2, 1), (-1.25, 37.5, 39)]:
+        args = [center], [-0.75], dims, 1.0, radius, radius / 3
+        assert rel_diff(oracle(*args), voxelize(*args)) < RTOL
+
+
+@requires_extension
+@pytest.mark.parametrize("radius_sq", [2.75, 18.75, 56.75])
+def test_fractional_spacing_cutoff_conserves_single_atom_weight(radius_sq):
+    # Several lattice points lie on the cutoff in exact arithmetic. Both CUDA
+    # passes must make the same inclusion decision after float32 rounding.
+    for spacing in np.linspace(0.05, 1.0, 40, dtype=np.float32):
+        step = float(spacing)
+        center = [10.5 * step] * 3
+        radius = np.sqrt(radius_sq) * step
+        grid = voxelize([center], [1.0], (22, 22, 22), step, radius, radius / 3)
+        assert grid.sum() == pytest.approx(1.0, rel=RTOL), step
+
+
+@requires_extension
 @pytest.mark.parametrize("channels", [4, 7, 8])
 def test_large_density_channels_against_oracle(channels):
     from nearl import all_actions as cuda
