@@ -383,3 +383,55 @@ def test_native_chem_is_optional_for_mass(monkeypatch, traj):
         mass = Mass()
         mass.cache(traj)
         assert mass.cached_array.shape == (N_ATOMS,)
+
+
+@pytest.mark.parametrize("hook", ["wrapped", "alias"])
+def test_custom_donor_before_chemtools_import(tmp_path, monkeypatch, hook):
+    import subprocess
+    import sys
+
+    pytest.importorskip("nearl.chem_actions")
+    path = tmp_path / "wrapped.pdb"
+    path.write_text(_pdb())
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import functools
+import sys
+from openbabel import openbabel as ob
+
+@functools.wraps(ob.OBAtom.IsHbondDonor)
+def donor(atom):
+    return True
+
+ob.OBAtom.IsHbondDonor = donor if sys.argv[2] == "wrapped" else ob.OBAtom.IsAromatic
+assert "nearl.chemtools" not in sys.modules
+from nearl.io import Trajectory
+from nearl.features import HBondDonor
+from nearl.featurizer import _cache_features
+import os
+def evaluate(flag):
+    os.environ["NEARL_NATIVE_CHEM"] = flag
+    traj = Trajectory(sys.argv[1])
+    feat = HBondDonor()
+    try:
+        _cache_features([feat], traj, 0)
+    except TypeError as exc:
+        # Some SWIG versions do not bind reassigned built-ins to the atom.
+        if sys.argv[2] != "alias":
+            raise
+        return str(exc)
+    assert len(feat.cached_array) == traj.top.n_atoms
+    if sys.argv[2] == "wrapped":
+        assert feat.cached_array.all()
+    return feat.cached_array.tolist()
+
+assert evaluate("0") == evaluate("1")
+""",
+            str(path),
+            hook,
+        ],
+        check=True,
+    )

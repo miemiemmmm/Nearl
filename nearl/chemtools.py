@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import os
+from types import BuiltinFunctionType
 
 import numpy as np
 from openbabel import openbabel as ob
@@ -159,44 +160,46 @@ _NATIVE_METHODS = (
 )
 
 
-def _binding_hooks():
-    return (
+_BINDING_CLASSES = (ob.OBMol, ob.OBAtom, ob.OBMolAtomIter)
+_BINDING_METHODS = (
+    (ob.OBAtom, (*_NATIVE_METHODS, "SetAtomicNum", "SetVector")),
+    (
         ob.OBMol,
-        ob.OBAtom,
-        ob.OBMolAtomIter,
-        *(
-            getattr(ob.OBAtom, name, None)
-            for name in (*_NATIVE_METHODS, "SetAtomicNum", "SetVector")
+        (
+            "BeginModify",
+            "NewAtom",
+            "AddBond",
+            "EndModify",
+            "SetDimension",
+            "PerceiveBondOrders",
         ),
-        *(
-            getattr(ob.OBMol, name, None)
-            for name in (
-                "BeginModify",
-                "NewAtom",
-                "AddBond",
-                "EndModify",
-                "SetDimension",
-                "PerceiveBondOrders",
-            )
-        ),
-    )
-
-
-_BINDINGS = _binding_hooks()
+    ),
+)
 
 
 def _standard_bindings():
-    # Also reject user wrappers installed before this module was imported.
-    return (
-        _build_obmol is _ORIGINAL_BUILD
-        and traj_to_obmol is _ORIGINAL_CONVERT
-        and _binding_hooks() == _BINDINGS
-        and all(
-            getattr(f, "__module__", None)
-            in ("openbabel.openbabel", "openbabel._openbabel")
-            for f in _BINDINGS
+    if (
+        _build_obmol is not _ORIGINAL_BUILD
+        or traj_to_obmol is not _ORIGINAL_CONVERT
+        or (ob.OBMol, ob.OBAtom, ob.OBMolAtomIter) != _BINDING_CLASSES
+        or any(
+            getattr(cls, "__module__", None) != "openbabel.openbabel"
+            for cls in _BINDING_CLASSES
         )
-    )
+    ):
+        return False
+
+    # A wrapper installed before import can copy SWIG metadata with functools.wraps.
+    # Check each built-in against its corresponding low-level entry point.
+    native = getattr(ob, "_openbabel", None)
+    for cls, names in _BINDING_METHODS:
+        for name in names:
+            method = getattr(cls, name, None)
+            if not isinstance(method, BuiltinFunctionType) or method != getattr(
+                native, f"{cls.__name__}_{name}", None
+            ):
+                return False
+    return True
 
 
 def _native_labels(trajectory, frame_index, key):
