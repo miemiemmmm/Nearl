@@ -698,4 +698,5 @@ PYBIND11_MODULE(all_actions, m) {
         py::arg("grid_dims"), py::arg("spacing"), py::arg("cutoff"), py::arg("sigma"),
         py::arg("type_agg"), py::kw_only(), py::arg("out") = py::none(),
         "Voxelize a trajectory into CUDA memory.");
+  m.attr("_native_density_flow_dlpack") = m.attr("density_flow_dlpack");
 }

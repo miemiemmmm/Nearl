@@ -932,3 +932,18 @@ def test_device_group_lifetime_and_hooks(monkeypatch):
     monkeypatch.setattr(commands, "density_flow", custom)
     stream.run()
     np.testing.assert_array_equal(writer["0"].cpu().numpy(), 17.0)
+
+    scale = torch.ones((), device="cuda", requires_grad=True)
+    loss = (scale * second["0"]).sum()
+    second["1"].div_(2)
+    loss.backward()
+    torch.testing.assert_close(scale.grad, second["0"].sum())
+
+    monkeypatch.setattr(commands, "density_flow", commands._DENSITY_FLOW)
+
+    def intercepted(*args, **kwargs):
+        raise RuntimeError("DLPack command intercepted")
+
+    monkeypatch.setattr(commands, "density_flow_dlpack", intercepted)
+    with pytest.raises(RuntimeError, match="DLPack command intercepted"):
+        stream.run()

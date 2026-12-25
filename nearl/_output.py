@@ -1,6 +1,7 @@
 """Assemble complete samples on the consumer before handing off owned batches."""
 
 from contextlib import closing
+from math import prod
 
 import numpy as np
 
@@ -38,7 +39,15 @@ class BatchOutputManager:
         first, (coords, _) = task[0]
         keys = tuple(f.outkey for f, _ in task)
         shape = tuple(first.dims)
-        if not hasattr(commands.all_actions, "_density_channels_into"):
+        bindings = vars(commands.all_actions)
+        if (
+            "_density_channels_into" not in bindings
+            or commands.density_flow_dlpack is not commands._DENSITY_FLOW_DLPACK
+            or "density_flow_dlpack" not in bindings
+            or bindings["density_flow_dlpack"]
+            is not bindings.get("_native_density_flow_dlpack")
+            or self.size * len(keys) * prod(first.dims.tolist()) > 2**31 - 1
+        ):
             return False
         if torch.cuda.current_device() != self.writer.device.index:
             raise RuntimeError("Current CUDA device changed since writer creation")
@@ -55,7 +64,11 @@ class BatchOutputManager:
                 device=self.writer.device,
             )
             self.groups[keys] = data
-            self.arrays.update(zip(keys, data.unbind()))
+            # Import disjoint slices separately so an in-place operation on
+            # one channel cannot invalidate another channel's autograd history.
+            self.arrays.update(
+                (k, torch.from_dlpack(v)) for k, v in zip(keys, data.unbind())
+            )
         for key in keys:
             self._check_layout(key, shape, torch.float32)
         first._measure(
