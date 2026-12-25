@@ -7,6 +7,7 @@ The default is one. Budget producer_threads * NEARL_QUERY_THREADS cores.
 import logging
 import os
 from contextlib import closing
+from types import ModuleType
 
 import numpy as np
 
@@ -193,11 +194,16 @@ def can_batch_density(bundle):
     """Only queue a complete density sample when it can run as one command."""
     from .features import _BUILTIN_MEASURE, DensityFlow
 
+    if not isinstance(commands.all_actions, ModuleType):
+        return False
+    bindings = vars(commands.all_actions)
+
     if (
         not 4 <= len(bundle) <= 8
         or commands.density_flow is not commands._DENSITY_FLOW
-        or vars(commands.all_actions).get("density_flow") is not commands._NATIVE_FLOW
-        or "_density_channels" not in vars(commands.all_actions)
+        or bindings.get("_native_density_flow") is None
+        or bindings.get("density_flow") is not bindings["_native_density_flow"]
+        or "_density_channels" not in bindings
     ):
         return False
     if any(type(f) is not DensityFlow for f, _ in bundle):

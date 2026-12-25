@@ -256,7 +256,6 @@ def density_flow(traj, weights, grid_dims, spacing, cutoff, sigma, type_agg):
 
 
 _DENSITY_FLOW = density_flow
-_NATIVE_FLOW = vars(all_actions).get("density_flow")
 
 
 def viewpoint_histogram_xyzr(

@@ -570,3 +570,60 @@ def test_density_fallback_respects_native_hook_and_single_task_capacity(monkeypa
     monkeypatch.setattr(PrefetchBuffer, "put", track)
     _pipeline(_channels(), systems=("a",))._produce_tasks(PrefetchBuffer(capacity=100))
     assert queued and not any(isinstance(item, list) for item in queued)
+
+
+def test_density_hook_before_commands_import():
+    """Simulate an application instrumenting the CUDA binding during startup."""
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import types
+import numpy as np
+import nearl
+
+try:
+    from nearl import all_actions as cuda
+except ImportError:
+    cuda = types.ModuleType('nearl.all_actions')
+    nearl.all_actions = cuda
+    cuda._native_density_flow = cuda.density_flow = lambda *a: None
+    cuda._density_channels = lambda *a: None
+
+assert 'nearl.commands' not in sys.modules
+original = cuda.density_flow
+cuda.density_flow = lambda *a: None
+from nearl._shared import can_batch_density
+from nearl.features import DensityFlow
+coords = np.ones((1, 1, 3), dtype=np.float32)
+bundle = [(DensityFlow(dims=8, spacing=1., sigma=1., cutoff=2.),
+           (coords, np.ones(1, dtype=np.float32))) for _ in range(4)]
+assert not can_batch_density(bundle)
+cuda.density_flow = original
+assert can_batch_density(bundle)
+del cuda._native_density_flow
+assert not can_batch_density(bundle)
+""",
+        ],
+        check=True,
+    )
+
+
+def test_density_fallback_for_slotted_backend(monkeypatch):
+    from nearl import commands
+    from nearl._shared import can_batch_density
+
+    class Backend:
+        __slots__ = ()
+
+        def density_flow(self, *args):
+            return np.zeros((8, 8, 8), dtype=np.float32)
+
+    monkeypatch.setattr(commands, "all_actions", Backend())
+    coords = np.ones((1, 1, 3), dtype=np.float32)
+    assert not can_batch_density([(DensityFlow(), (coords, np.ones(1)))] * 4)

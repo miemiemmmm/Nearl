@@ -629,6 +629,8 @@ PYBIND11_MODULE(all_actions, m) {
   bind_action(m, "density_flow", &do_traj_voxelize, py::arg("traj"), py::arg("weights"),
               py::arg("grid_dims"), py::arg("spacing"), py::arg("cutoff"), py::arg("sigma"),
               py::arg("type_agg"), "Voxelize a trajectory");
+  // Save the binding before Python callers can replace it.
+  m.attr("_native_density_flow") = m.attr("density_flow");
 
   bind_action(m, "aggregate", &do_aggregation, py::arg("arr"), py::arg("type_agg"),
               "Aggregate the observable (nframes, ngridpoints) to a single frame (ngridpoints)");
