@@ -50,10 +50,10 @@ jobs:
             --ignore=pytests/test_pipeline_equivalence.py \
             --ignore=pytests/test_visualization.py
 
-      - name: Check optional native chemistry with conda Open Babel
+      - name: Check optional native chemistry with the active Open Babel bindings
         shell: bash -el {0}
         run: |
-          make -C src chem_actions OPENBABEL_ROOT="$CONDA_PREFIX"
+          make -C src chem_actions
           cp src/chem_actions.so nearl/
-          python -c "from nearl import chem_actions; print(chem_actions.version)"
+          python -c "import openbabel; from nearl import chem_actions; print(chem_actions.version)"
           NEARL_NATIVE_CHEM=1 python -m pytest -q pytests/test_obmol_cache.py pytests/test_cache_properties.py

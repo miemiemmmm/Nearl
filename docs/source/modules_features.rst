@@ -24,19 +24,19 @@ Optional native chemistry
 
 For Linux development checkouts, build the optional extension against the
 same Open Babel 3 headers, shared library and C++ ABI as the active Python
-bindings. For a conda installation with the development headers installed:
+bindings. With development headers installed:
 
 .. code-block:: bash
 
-   make -C src chem_actions OPENBABEL_ROOT="$CONDA_PREFIX"
+   make -C src chem_actions
    cp src/chem_actions.so nearl/
-   python -c "from nearl import chem_actions; print(chem_actions.version)"
+   python -c "import openbabel; from nearl import chem_actions; print(chem_actions.version)"
    export NEARL_NATIVE_CHEM=1
 
-For an openbabel-wheel distribution with bundled headers and the old GNU
-C++ ABI, omit ``OPENBABEL_ROOT`` and pass
-``CHEM_CXXFLAGS=-D_GLIBCXX_USE_CXX11_ABI=0`` to make. Rebuild when changing
-environments. The standard installation does not require Open Babel headers.
+The build checks for bundled headers first, then the active Python prefix.
+It uses GNU nm to detect the C++ ABI of the selected library. For a custom
+location, set OPENBABEL_ROOT to the prefix matching the Python bindings.
+Rebuild when changing environments. The standard installation does not require Open Babel headers.
 
 With this switch, built-in feature sets can read pytraj topology columns
 and build a private molecule in C++. The first label request computes
