@@ -1636,6 +1636,15 @@ class DynamicFeature(Feature):
                 )
             )
 
+        self._warn_counts(raw_counts)
+        ret_coord = np.ascontiguousarray(coords[:, :max_atom_nr], dtype=np.float32)
+        ret_weight = np.ascontiguousarray(
+            weights[:, :max_atom_nr].flatten(), dtype=np.float32
+        )
+        return ret_coord, ret_weight
+
+    def _warn_counts(self, raw_counts):
+        n_frames = len(raw_counts)
         if np.any(raw_counts > self.MAX_ALLOWED_ATOMS):
             logger.warning(
                 f"{self.classname}: The maximum allowed atom slice is {self.MAX_ALLOWED_ATOMS} but the maximum atom number is {int(raw_counts.max())}"
@@ -1645,12 +1654,6 @@ class DynamicFeature(Feature):
             logger.warning(
                 f"{self.classname}: {zero_count} out of {n_frames} frames has no atoms in the box. The coordinates will be padded with {self.DEFAULT_COORD} and 0.0 for the weights."
             )
-
-        ret_coord = np.ascontiguousarray(coords[:, :max_atom_nr], dtype=np.float32)
-        ret_weight = np.ascontiguousarray(
-            weights[:, :max_atom_nr].flatten(), dtype=np.float32
-        )
-        return ret_coord, ret_weight
 
     def run(self, frames, weights):
         """
@@ -1839,6 +1842,14 @@ class MarchingObservers(DynamicFeature):
             f"Timing_OBS: {time.perf_counter() - st:.6f} seconds for {coords.shape[1]} atoms"
         )
         return ret_arr.reshape(self.dims)
+
+
+# Capture the original implementations before callers can patch these classes.
+# _shared may be imported much later, after application setup.
+_BUILTIN_QUERIES = {
+    cls: cls.query for cls in (DynamicFeature, DensityFlow, MarchingObservers)
+}
+_BUILTIN_RUNS = {cls: cls.run for cls in _BUILTIN_QUERIES}
 
 
 ###############################################################################

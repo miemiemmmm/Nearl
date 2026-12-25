@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstring>
 #include <vector>
+#include <unordered_set>
 
 #include "pybind11/numpy.h"
 #include "pybind11/pybind11.h"
@@ -182,9 +183,88 @@ py::tuple do_batched_gather(DoubleInput frame_coords, BoolInput mask, FloatInput
   return py::make_tuple(coords_out, weights_out, raw_counts_out, max_atom_nr);
 }
 
+// boxes[o] stores the same float32 lower, upper and translation vectors
+// used by crop_mask and batched_gather. Each observer owns its output.
+using Residues = py::array_t<py::ssize_t, py::array::c_style | py::array::forcecast>;
+py::list query_observers(DoubleInput frames, FloatInput boxes, BoolInput selected,
+                         Residues residues, bool byres, FloatInput columns, int cap,
+                         float sentinel) {
+  using Index = py::ssize_t;
+  auto xyz = frames.unchecked<3>();
+  auto box = boxes.unchecked<3>();
+  auto keep = selected.unchecked<1>();
+  auto ids = residues.unchecked<1>();
+  auto props = columns.unchecked<2>();
+  const Index nf = xyz.shape(0), na = xyz.shape(1), nc = props.shape(0);
+  if (xyz.shape(2) != 3 || box.shape(1) != 3 || box.shape(2) != 3 || keep.shape(0) != na ||
+      ids.shape(0) != na || props.shape(1) != na || nc == 0 || cap < 0)
+    throw py::value_error("Inconsistent observer geometry, atom columns or cap");
+
+  py::list result;
+  for (Index o = 0; o < box.shape(0); ++o) {
+    std::vector<Index> atoms, offsets{0};
+    Index width = 0;
+    py::array_t<Index> counts(nf);
+    auto raw = counts.mutable_unchecked<1>();
+    {
+      py::gil_scoped_release release;
+      std::unordered_set<Index> hit;
+      for (Index f = 0; f < nf; ++f) {
+        hit.clear();
+        Index count = 0;
+        auto append = [&](Index a) {
+          if (count++ < cap)
+            atoms.push_back(a);
+        };
+        for (Index a = 0; a < na; ++a) {
+          if (!keep(a))
+            continue;
+          const double x = xyz(f, a, 0), y = xyz(f, a, 1), z = xyz(f, a, 2);
+          if (x > box(o, 0, 0) && x < box(o, 1, 0) && y > box(o, 0, 1) && y < box(o, 1, 1) &&
+              z > box(o, 0, 2) && z < box(o, 1, 2)) {
+            if (byres)
+              hit.insert(ids(a));
+            else
+              append(a);
+          }
+        }
+        // Selection applies to the seeds, never to the expanded residue.
+        if (byres)
+          for (Index a = 0; a < na; ++a)
+            if (hit.count(ids(a)))
+              append(a);
+        raw(f) = count;
+        width = std::max(width, std::min<Index>(count, cap));
+        offsets.push_back(atoms.size());
+      }
+    }
+
+    py::array_t<float> coords({nf, width, Index(3)});
+    py::array_t<float> weights({nc, nf, width});
+    auto out = coords.mutable_unchecked<3>();
+    auto w = weights.mutable_unchecked<3>();
+    {
+      py::gil_scoped_release release;
+      for (Index f = 0; f < nf; ++f) {
+        for (Index j = 0; j < width; ++j) {
+          const bool valid = j < offsets[f + 1] - offsets[f];
+          const Index a = valid ? atoms[offsets[f] + j] : 0;
+          for (Index d = 0; d < 3; ++d)
+            out(f, j, d) = valid ? static_cast<float>(xyz(f, a, d)) + box(o, 2, d) : sentinel;
+          for (Index c = 0; c < nc; ++c)
+            w(c, f, j) = valid ? props(c, a) : 0.f;
+        }
+      }
+    }
+    result.append(py::make_tuple(coords, weights, counts));
+  }
+  return result;
+}
+
 } // namespace
 
 PYBIND11_MODULE(host_actions, m) {
+  m.def("query_observers", &query_observers);
   m.def("crop_mask", &do_crop_mask, py::arg("points"), py::arg("lower"), py::arg("upper"),
         "Boolean mask of which atoms fall inside an axis-aligned box");
   m.def("gather_translate", &do_gather_translate, py::arg("points"), py::arg("mask"),
