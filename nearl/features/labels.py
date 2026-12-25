@@ -133,8 +133,8 @@ class LabelStepping(LabelAffinity):
             "The base value should be set before the query"
         )
         final_label = self.base_value // 2
-        final_label = min(final_label, 5)
-        return (final_label,)
+        # Keep the label dtype stable when an affinity crosses the clamp.
+        return (min(final_label, type(final_label)(5)),)
 
 
 class LabelRMSD(LabelAffinity):
