@@ -39,6 +39,7 @@ void DeviceContext::finalize() {
   CUDA_CHECK(cudaSetDevice(device_));
   if (stream_) {
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    density_graph.reset();
     CUDA_CHECK(cudaStreamDestroy(stream_));
     stream_ = 0;
   }
@@ -73,6 +74,11 @@ void *DeviceContext::get_buffer(size_t min_bytes, size_t slot) {
   if (slot >= NUM_SLOTS) {
     throw std::runtime_error("DeviceContext: buffer slot out of range");
   }
+  // Invalidate captured pointers before releasing a referenced allocation.
+  if (buffers_[slot].capacity < min_bytes &&
+      (slot == size_t(BufferSlot::COORDS) || slot == size_t(BufferSlot::WEIGHTS) ||
+       slot == size_t(BufferSlot::TMP_GRID) || slot == size_t(BufferSlot::TRAJ_DYNAMICS)))
+    density_graph.reset();
   return resize_buffer(buffers_[slot], min_bytes, false);
 }
 

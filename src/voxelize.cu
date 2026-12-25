@@ -2,6 +2,8 @@
 // Description: The CUDA implementation of the property density flow algorithm
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 
 #include "constants.h"
@@ -378,6 +380,96 @@ void voxelize_host(float *interpolated, const float *coord, const float *weight,
 }
 
 
+// One executable per context. Every node uses context-owned device storage.
+// Host transfers remain on the same stream outside the graph.
+struct DensityGraph {
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  cudaGraphNode_t interp[8]{};
+  int3 dims;
+  int frames, channels, agg, atoms = -1;
+  float spacing = 0, cutoff = 0, sigma = 0;
+
+  DensityGraph(int3 d, int f, int c, int a) : dims(d), frames(f), channels(c), agg(a) {}
+  DensityGraph(const DensityGraph &) = delete;
+  DensityGraph &operator=(const DensityGraph &) = delete;
+
+  ~DensityGraph() {
+    if (exec)
+      cudaGraphExecDestroy(exec);
+    if (graph)
+      cudaGraphDestroy(graph);
+  }
+
+  bool matches(int3 d, int f, int c, int a) const {
+    return d.x == dims.x && d.y == dims.y && d.z == dims.z && f == frames && c == channels &&
+           a == agg;
+  }
+
+  void run(float *coords, float *weights, float *scratch, float *out, int n, float step,
+           float radius, float width, cudaStream_t stream) {
+    const bool build = !exec;
+    if (build)
+      CUDA_CHECK(cudaGraphCreate(&graph, 0));
+    if (build || n != atoms || step != spacing || radius != cutoff || width != sigma) {
+      cudaGraphNode_t last = nullptr;
+      // Preserve the single-stream dependency chain, including median scratch reuse.
+      auto clear = [&](float *ptr, size_t count) {
+        cudaMemsetParams params{};
+        params.dst = ptr;
+        params.elementSize = sizeof(float);
+        params.width = count;
+        params.height = 1;
+        cudaGraphNode_t node;
+        CUDA_CHECK(
+            cudaGraphAddMemsetNode(&node, graph, last ? &last : nullptr, last ? 1 : 0, &params));
+        last = node;
+      };
+      int points = dims.x * dims.y * dims.z;
+      for (int c = 0; c < channels; ++c) {
+        auto *column = weights + static_cast<size_t>(c) * frames * n;
+        void *inputs[] = {&coords, &column, &scratch, &dims, &step, &radius, &width, &n};
+        cudaKernelNodeParams voxel{};
+        voxel.func = reinterpret_cast<void *>(frame_interp_global);
+        voxel.gridDim = dim3(n, frames);
+        voxel.blockDim = dim3(BLOCK_SIZE);
+        voxel.sharedMemBytes = BLOCK_SIZE * sizeof(float);
+        voxel.kernelParams = inputs;
+        if (!build) {
+          CUDA_CHECK(cudaGraphExecKernelNodeSetParams(exec, interp[c], &voxel));
+          continue;
+        }
+        clear(scratch, static_cast<size_t>(points) * frames);
+        CUDA_CHECK(cudaGraphAddKernelNode(&interp[c], graph, &last, 1, &voxel));
+        last = interp[c];
+        auto *output = out + static_cast<size_t>(c) * points;
+        clear(output, points);
+        void *reduce_args[] = {&scratch, &output, &frames, &points, &agg};
+        cudaKernelNodeParams reduce{};
+        reduce.func = reinterpret_cast<void *>(gridwise_aggregation_global);
+        reduce.gridDim = dim3((points + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        reduce.blockDim = dim3(BLOCK_SIZE);
+        reduce.kernelParams = reduce_args;
+        cudaGraphNode_t node;
+        CUDA_CHECK(cudaGraphAddKernelNode(&node, graph, &last, 1, &reduce));
+        last = node;
+      }
+      if (build) {
+#if CUDART_VERSION >= 12000
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+#else
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+#endif
+      }
+      atoms = n;
+      spacing = step;
+      cutoff = radius;
+      sigma = width;
+    }
+    CUDA_CHECK(cudaGraphLaunch(exec, stream));
+  }
+};
+
 /**
  * @brief GPU entry point for trajectory density flow with frame aggregation.
  *
@@ -436,25 +528,41 @@ void trajectory_voxelization_host(float *voxelize_dynamics, const float *coord, 
   copy_h2d_async(ctx, weight_gpu, weight, weight_count * sizeof(float), BufferSlot::WEIGHTS,
                  stream);
   int3 dims3 = make_int3(dims[0], dims[1], dims[2]);
-  // Reuse frame scratch in stream order. The reduced grids occupy disjoint
-  // slices so a single download completes the entire sample.
-  for (int c = 0; c < channels; ++c) {
-    auto *output = tmp_voxel_gpu + static_cast<size_t>(c) * gridpoint_nr;
-    CUDA_CHECK(
-        cudaMemsetAsync(voxelize_dynamics_gpu, 0, frame_nr * gridpoint_nr * sizeof(float), stream));
+  const char *mode = std::getenv("NEARL_CUDA_GRAPH");
+  if (use_ctx && channels >= 4 && channels <= 8 && atom_nr > 0 && mode &&
+      std::strcmp(mode, "1") == 0) {
+    auto &plan = ctx->density_graph;
+    if (!plan || !plan->matches(dims3, frame_nr, channels, type_agg))
+      plan = std::make_shared<DensityGraph>(dims3, frame_nr, channels, type_agg);
+    try {
+      plan->run(coord_gpu, weight_gpu, voxelize_dynamics_gpu, tmp_voxel_gpu, atom_nr, spacing,
+                cutoff, sigma, stream);
+    } catch (...) {
+      // A partial parameter update must never be replayed.
+      plan.reset();
+      throw;
+    }
+  } else {
+    // Reuse frame scratch in stream order. The reduced grids occupy disjoint
+    // slices so a single download completes the entire sample.
+    for (int c = 0; c < channels; ++c) {
+      auto *output = tmp_voxel_gpu + static_cast<size_t>(c) * gridpoint_nr;
+      CUDA_CHECK(cudaMemsetAsync(voxelize_dynamics_gpu, 0, frame_nr * gridpoint_nr * sizeof(float),
+                                 stream));
 
-    // Process every frame in one launch; blockIdx.y selects the frame.
-    if (atom_nr > 0)
-      frame_interp_global<<<dim3(atom_nr, frame_nr, 1), BLOCK_SIZE, BLOCK_SIZE * sizeof(float),
-                            stream>>>(coord_gpu, weight_gpu + c * stride, voxelize_dynamics_gpu,
-                                      dims3, spacing, cutoff, sigma, atom_nr);
-    CUDA_CHECK_KERNEL();
+      // Process every frame in one launch; blockIdx.y selects the frame.
+      if (atom_nr > 0)
+        frame_interp_global<<<dim3(atom_nr, frame_nr, 1), BLOCK_SIZE, BLOCK_SIZE * sizeof(float),
+                              stream>>>(coord_gpu, weight_gpu + c * stride, voxelize_dynamics_gpu,
+                                        dims3, spacing, cutoff, sigma, atom_nr);
+      CUDA_CHECK_KERNEL();
 
-    // Aggregate the frames and copy the result to the host
-    CUDA_CHECK(cudaMemsetAsync(output, 0, gridpoint_nr * sizeof(float), stream));
-    gridwise_aggregation_global<<<grid_size, BLOCK_SIZE, 0, stream>>>(
-        voxelize_dynamics_gpu, output, frame_nr, gridpoint_nr, type_agg);
-    CUDA_CHECK_KERNEL();
+      // Aggregate the frames and copy the result to the host
+      CUDA_CHECK(cudaMemsetAsync(output, 0, gridpoint_nr * sizeof(float), stream));
+      gridwise_aggregation_global<<<grid_size, BLOCK_SIZE, 0, stream>>>(
+          voxelize_dynamics_gpu, output, frame_nr, gridpoint_nr, type_agg);
+      CUDA_CHECK_KERNEL();
+    }
   }
   CUDA_CHECK(cudaMemcpyAsync(voxelize_dynamics, tmp_voxel_gpu, output_count * sizeof(float),
                              cudaMemcpyDeviceToHost, stream));

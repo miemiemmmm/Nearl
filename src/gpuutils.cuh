@@ -7,6 +7,7 @@
 #include "cuda_runtime.h"
 #include "constants.h"
 
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -49,6 +50,7 @@ inline void check_failed(cudaError_t err, const char *expr, const char *file, in
  */
 class DeviceContext {
 public:
+  std::shared_ptr<struct DensityGraph> density_graph;
   static constexpr size_t NUM_SLOTS = 10;
 
   DeviceContext();

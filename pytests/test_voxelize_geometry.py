@@ -404,3 +404,67 @@ def test_eight_density_channels_do_not_share_median_scratch():
         assert rel_diff(np.median(grids, axis=0), result[channel]) < RTOL
     with pytest.raises(ValueError):
         cuda._density_channels(xyz, np.zeros((9, 30)), *args)
+
+
+@requires_extension
+def test_density_graph_variable_shapes_and_lifetime(monkeypatch):
+    from nearl import all_actions as cuda
+
+    rng = np.random.default_rng(814)
+    monkeypatch.setenv("NEARL_CUDA_GRAPH", "1")
+    cuda.finalize_context()
+    for frames, channels, dims, sigma, agg in (
+        (2, 4, (4, 5, 6), 1.0, 1),
+        (2, 4, (4, 5, 6), 0.6, 1),
+        (2, 4, (5, 4, 6), 0.6, 3),
+        (3, 8, (6, 5, 4), 1.2, 5),
+    ):
+        for atoms in (7, 7, 5, 0, 17, 3):
+            xyz = rng.uniform(-0.2, 3, (frames, atoms, 3)).astype(np.float32)
+            w = rng.normal(size=(channels, frames * atoms)).astype(np.float32)
+            args = (dims, 0.75, 2.3, sigma, agg)
+            actual = cuda._density_channels(xyz, w, *args)
+            reduced = {1: np.mean, 3: np.median, 5: np.max}[agg]
+            for i, weights in enumerate(w):
+                grids = [
+                    oracle(c, row, *args[:-1])
+                    for c, row in zip(xyz, weights.reshape(frames, atoms))
+                ]
+                assert rel_diff(reduced(grids, axis=0), actual[i]) < RTOL
+    cuda.finalize_context()
+    np.testing.assert_allclose(
+        cuda._density_channels(xyz, w, *args), actual, rtol=1e-6, atol=1e-6
+    )
+
+
+@requires_extension
+def test_density_graph_invalidates_other_commands_and_updates(monkeypatch):
+    from nearl import all_actions as cuda
+
+    cuda.finalize_context()
+    rng = np.random.default_rng(815)
+    xyz = rng.uniform(0, 3, (5, 6, 3)).astype(np.float32)
+    weights = rng.uniform(-1, 1, (4, 30)).astype(np.float32)
+    dims = (4, 5, 6)
+
+    def invoke(agg=1, spacing=0.75, cutoff=2.3):
+        return cuda._density_channels(xyz, weights, dims, spacing, cutoff, 1.0, agg)
+
+    monkeypatch.setenv("NEARL_CUDA_GRAPH", "1")
+    expected = invoke()
+    # Other operators grow the context's scratch, coordinates and weight slots
+    # without changing the next density call's key or interpolation parameters.
+    cuda.aggregate(np.ones((64, 4096), np.float32), 1)
+    np.testing.assert_allclose(invoke(), expected, rtol=1e-6, atol=1e-6)
+    cuda.frame_voxelize(
+        np.ones((1024, 3), np.float32), np.ones(1024, np.float32), dims, 1, 2, 1, 0
+    )
+    np.testing.assert_allclose(invoke(), expected, rtol=1e-6, atol=1e-6)
+    for agg in range(1, 9):
+        for spacing, cutoff in ((0.75, 2.3), (1.0, 2.3), (1.0, 1.9)):
+            monkeypatch.setenv("NEARL_CUDA_GRAPH", "0")
+            direct = invoke(agg, spacing, cutoff)
+            monkeypatch.setenv("NEARL_CUDA_GRAPH", "1")
+            np.testing.assert_allclose(
+                invoke(agg, spacing, cutoff), direct, rtol=1e-6, atol=1e-6
+            )
