@@ -18,6 +18,7 @@ device write instead of an exception.
 """
 
 import gc
+import os
 import subprocess
 import sys
 
@@ -407,3 +408,46 @@ def test_invalid_type_leaves_output_untouched(obs, agg):
             TRAJ, WEIGHTS_TRAJ, DIMS, SPACING, CUTOFF, obs, agg, out=out
         )
     assert torch.all(out == 17.0)
+
+
+@pytest.mark.skipif(
+    os.environ.get("NEARL_TEST_CUDA_OOM") != "1",
+    reason="Requires an idle, dedicated CUDA device with at most 8 GiB",
+)
+@pytest.mark.parametrize("channels", [4, 1])
+def test_contextless_density_oom_releases_inputs(channels):
+    """Run on a dedicated GPU because mem_get_info measures the entire device."""
+    if commands.context_valid():
+        commands.finalize_context()
+    frames, atoms = 32767, 16
+    dims = np.array([32, 32, 64], dtype=np.int32)
+    coords = np.zeros((frames, atoms, 3), dtype=np.float32)
+    weights = np.ones((channels, frames * atoms), dtype=np.float32)
+    out = torch.ones((channels, 1, *dims), dtype=torch.float32, device="cuda")
+    mib = 1 << 20
+    free, total = torch.cuda.mem_get_info()
+    scratch = frames * int(np.prod(dims)) * 4
+    if total > 8192 * mib or not 256 * mib < free < scratch - 128 * mib:
+        pytest.skip("Need space for the inputs but not the trajectory grid")
+
+    for _ in range(3):
+        before = torch.cuda.mem_get_info()[0]
+        with pytest.raises(RuntimeError, match="cudaErrorMemoryAllocation"):
+            if channels == 1:
+                commands.density_flow_dlpack(
+                    coords, weights[0], dims, 1.0, 2.0, 1.0, 1, out=out[0, 0]
+                )
+            else:
+                commands.all_actions._density_channels_into(
+                    coords, weights, dims, 1.0, 2.0, 1.0, 1, out, 1, 0
+                )
+        after = torch.cuda.mem_get_info()[0]
+        print("Unreleased MiB", (before - after) / mib)
+        assert before - after < weights[0].nbytes
+
+    # The same process and caller-owned output must still work after an OOM.
+    weights.fill(0)
+    commands.density_flow_dlpack(
+        coords[:1], weights[0, :atoms], dims, 1.0, 2.0, 1.0, 1, out=out[0, 0]
+    )
+    assert torch.count_nonzero(out[0, 0]) == 0
