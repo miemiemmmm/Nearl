@@ -5,6 +5,7 @@ The default is one. Budget producer_threads * NEARL_QUERY_THREADS cores.
 """
 
 import logging
+import math
 import os
 from contextlib import closing
 from types import ModuleType
@@ -209,6 +210,13 @@ def can_batch_density(bundle):
     if any(type(f) is not DensityFlow for f, _ in bundle):
         return False
     first, (coords, _) = bundle[0]
+    # Grid dimensions are tiny integer vectors. Convert to Python integers
+    # once for exact comparison and an overflow-free allocation bound.
+    if first.dims is None or first.dims.shape != (3,):
+        return False
+    dims = first.dims.tolist()
+    if min(dims) <= 0:
+        return False
     for f, (points, _) in bundle:
         if (
             coords is not points
@@ -218,12 +226,13 @@ def can_batch_density(bundle):
             or f.agg != first.agg
             or f.spacing != first.spacing
             or f.cutoff != first.cutoff
-            or not np.array_equal(f.dims, first.dims)
+            or f.dims is None
+            or f.dims.tolist() != dims
         ):
             return False
     # Bound packed weights and outputs. The context retains its largest
     # allocations, and the writer queue may still own previous output grids.
-    return len(bundle) * (coords.size // 3 + int(np.prod(first.dims))) * 4 <= (32 << 20)
+    return len(bundle) * (coords.size // 3 + math.prod(dims)) * 4 <= (32 << 20)
 
 
 def density_batch(bundle):

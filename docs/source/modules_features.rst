@@ -79,3 +79,17 @@ Registration does not enable native batching for custom classes. The ordinary
 cache, query, run and dump hooks apply. With multiple producers, keep mutable
 trajectory state private to each feature clone and pass all inputs needed by
 the consumer through the query result. Register classes before starting workers.
+
+Mixed channel execution
+~~~~~~~~~~~~~~~~~~~~~~~
+
+With NEARL_SHARED_QUERY=1 and NEARL_BATCH_DENSITY=1 each producer plans
+contiguous runs of four to eight built-in DensityFlow channels. A run must
+share coordinates and match the existing grid, aggregation, hook and memory
+checks. For example, four compatible densities, a MarchingObservers channel
+and four more compatible densities execute in three operations in that order.
+An incompatible run falls back to individual calls. Longer runs are left
+unchanged. Custom queries retain the ordinary lazy path for the whole window.
+
+Run benchmarks/multichannel.py with --pipeline --mixed --float64 to measure
+seven density channels followed by a cumulative-weight observer.
