@@ -4,7 +4,7 @@ import numpy as np
 import pytraj as pt
 
 from .. import config, log, utils
-from . import Feature
+from .base import Feature
 
 
 class LabelIdentity(Feature):

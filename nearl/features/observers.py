@@ -4,7 +4,7 @@ import time
 
 from .. import commands
 from .._feature_types import SUPPORTED_OBSERVATION
-from . import DynamicFeature, logger
+from .base import DynamicFeature, logger
 
 
 class MarchingObservers(DynamicFeature):

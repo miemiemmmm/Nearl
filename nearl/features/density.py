@@ -3,7 +3,7 @@
 import time
 
 from .. import commands
-from . import DynamicFeature, logger
+from .base import DynamicFeature, logger
 
 
 class DensityFlow(DynamicFeature):

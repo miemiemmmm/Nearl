@@ -8,7 +8,7 @@ import numpy as np
 import pytraj as pt
 
 from .. import constants, log
-from . import Feature, logger
+from .base import Feature, logger
 
 
 class AtomicNumber(Feature):
