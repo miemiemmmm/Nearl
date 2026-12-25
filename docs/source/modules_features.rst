@@ -45,3 +45,37 @@ The GIL remains held during Open Babel calls to serialize perception.
 No charge model is changed. Custom topologies, existing Python molecules,
 unsupported bindings and ordinary direct feature calls keep the Python path.
 Measure cold and warm caches separately before enabling this option.
+
+Feature plugins
+~~~~~~~~~~~~~~~
+
+Import your plugin module explicitly before registering its name. For example,
+a separate module can declare a mass channel restricted to a selection.
+
+.. code-block:: python
+
+    from nearl.features import Mass
+    from nearl.plugins import FeatureSpec, register_feature
+
+    @register_feature("example.carbon_mass")
+    class CarbonMass(Mass):
+        def __init__(self, **options):
+            super().__init__(selection="@/C", **options)
+
+    engine.register_features([
+        FeatureSpec("example.carbon_mass", outkey="carbon"),
+        FeatureSpec("DensityFlow", weight_type="mass", outkey="flow"),
+        Mass(outkey="all"),
+    ])
+
+Built-in names match their class names. Names are case sensitive. Each spec
+constructs a new feature during registration, before its hook runs. Constructor
+arguments pass through unchanged. Unknown names raise KeyError and conflicting
+registrations raise ValueError. Existing instances still work directly.
+For a private namespace use FeatureRegistry from nearl.plugins, decorate with
+its register method and pass instances returned by its create method to the engine.
+
+Registration does not enable native batching for custom classes. The ordinary
+cache, query, run and dump hooks apply. With multiple producers, keep mutable
+trajectory state private to each feature clone and pass all inputs needed by
+the consumer through the query result. Register classes before starting workers.

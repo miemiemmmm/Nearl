@@ -23,6 +23,7 @@ from .pipeline import (
     PipelineCancelled,
     PrefetchBuffer,
 )
+from .plugins import FeatureSpec
 from .profiling import annotate, nvtx_range
 
 __all__ = [
@@ -464,16 +465,16 @@ class Featurizer:
 
         Parameters
         ----------
-        feature : :class:`nearl.features.Feature`
+        feature : :class:`nearl.features.Feature` or :class:`nearl.plugins.FeatureSpec`
 
         """
-        feature.hook(self)  # Hook the featurizer to the feature
+        if isinstance(feature, FeatureSpec):
+            feature = feature.build()
+        feature.hook(self)
+        if any(other.outkey == feature.outkey for other in self.FEATURESPACE):
+            raise ValueError("The output keys for the features should be unique.")
         self.FEATURESPACE.append(feature)
         self.FEATURENUMBER = len(self.FEATURESPACE)
-        output_keys = [i.outkey for i in self.FEATURESPACE]
-        if len(set(output_keys)) != len(output_keys):
-            print(np.unique(output_keys, return_counts=True))
-            raise ValueError("The output keys for the features should be unique.")
 
     def register_features(self, features):
         """
@@ -491,7 +492,7 @@ class Featurizer:
             for _, feature in features.items():
                 if config.verbose() or config.debug():
                     log(
-                        f"{self.classname}: Registering the feature named: {_} from {feature.classname} class"
+                        f"{self.classname}: Registering the feature named: {_} from {type(feature).__name__} class"
                     )
                 self.register_feature(feature)
 
