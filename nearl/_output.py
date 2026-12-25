@@ -4,7 +4,7 @@ from contextlib import closing
 
 import numpy as np
 
-from .io.writers import HDF5Writer, ResultBatch
+from .io.writers import DLPackWriter, HDF5Writer, ResultBatch
 from .pipeline import AsyncWriter
 from .profiling import annotate
 
@@ -24,6 +24,79 @@ class BatchOutputManager:
         self.column = 0
         self.offset = 0
 
+        self.groups = {}
+
+    @property
+    def device(self):
+        return self if isinstance(self.writer, DLPackWriter) else None
+
+    def density_into(self, task):
+        import torch
+
+        from . import commands
+
+        first, (coords, _) = task[0]
+        keys = tuple(f.outkey for f, _ in task)
+        shape = tuple(first.dims)
+        if not hasattr(commands.all_actions, "_density_channels_into"):
+            return False
+        if torch.cuda.current_device() != self.writer.device.index:
+            raise RuntimeError("Current CUDA device changed since writer creation")
+        for index, (feature, _) in enumerate(task, self.column):
+            if feature is not self.channels[index]:
+                raise RuntimeError("Unexpected feature order")
+        if keys not in self.groups:
+            # A previous row may have used individual commands for this group.
+            if any(k in self.arrays for k in keys):
+                return False
+            data = torch.empty(
+                (len(keys), self.size, *shape),
+                dtype=torch.float32,
+                device=self.writer.device,
+            )
+            self.groups[keys] = data
+            self.arrays.update(zip(keys, data.unbind()))
+        for key in keys:
+            self._check_layout(key, shape, torch.float32)
+        first._measure(
+            commands.all_actions._density_channels_into,
+            coords,
+            np.stack([args[1] for _, args in task]),
+            first.dims,
+            float(first.spacing),
+            float(first.cutoff),
+            float(first.sigma),
+            int(first.agg),
+            self.groups[keys],
+            self.size,
+            len(self.locations),
+        )
+        self.column += len(task)
+        return True
+
+    def _check_layout(self, key, shape, dtype):
+        layout = (tuple(shape), dtype)
+        if self.layout.setdefault(key, layout) != layout:
+            raise ValueError(f"Output shape or dtype changed for {key}")
+
+    def run_into(self, feature, queried):
+        import torch
+
+        if feature is not self.channels[self.column]:
+            raise RuntimeError("Unexpected feature order")
+        key = feature.outkey
+
+        def reserve(shape, dtype):
+            self._check_layout(key, shape, dtype)
+            if key not in self.arrays:
+                self.arrays[key] = torch.empty(
+                    (self.size, *shape), dtype=dtype, device=self.writer.device
+                )
+            return self.arrays[key][len(self.locations)]
+
+        self.writer._compute(feature, queried, reserve)
+        self.column += 1
+
     def submit(self, feature, result):
         if feature is not self.channels[self.column]:
             raise RuntimeError("Unexpected feature order")
@@ -32,9 +105,7 @@ class BatchOutputManager:
         if isinstance(self.writer, HDF5Writer) and value.dtype != np.float32:
             # HDF5 has always accepted mixed numeric scalar types.
             value = value.astype(np.float32)
-        layout = (value.shape, value.dtype)
-        if self.layout.setdefault(key, layout) != layout:
-            raise ValueError(f"Output shape or dtype changed for {key}")
+        self._check_layout(key, value.shape, value.dtype)
         if key not in self.arrays:
             self.arrays[key] = np.empty((self.size, *value.shape), dtype=value.dtype)
         self.arrays[key][len(self.locations)] = value
@@ -72,6 +143,7 @@ class BatchOutputManager:
             np.arange(self.offset, self.offset + count),
             *np.asarray(self.locations, dtype=np.int64).T,
         )
+        self.groups.clear()
         self.offset += count
         self.arrays = {}
         self.locations = []

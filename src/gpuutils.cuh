@@ -65,6 +65,7 @@ public:
   void finalize();
 
   bool valid() const { return initialized_; }
+  int device() const { return device_; }
 
   cudaStream_t stream() const { return stream_; }
 

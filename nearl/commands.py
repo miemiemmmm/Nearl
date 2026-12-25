@@ -256,6 +256,8 @@ def density_flow(traj, weights, grid_dims, spacing, cutoff, sigma, type_agg):
 
 
 _DENSITY_FLOW = density_flow
+_FRAME_VOXELIZE = frame_voxelize
+_MARCHING_OBSERVER = marching_observer
 
 
 def viewpoint_histogram_xyzr(

@@ -812,10 +812,11 @@ class Featurizer:
                     execute(item if self.writer is None else item[1], writer.submit)
                 else:
                     location, task = item
-                    execute(task, output.submit)
+                    execute(task, output.submit, output.device)
                     batch = output.finish_task(location)
                     if batch is not None:
                         yield batch
+                        batch = None
             if output is not None:
                 batch = output.take()
                 if batch is not None:

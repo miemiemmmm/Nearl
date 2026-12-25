@@ -14,7 +14,7 @@ void voxelize_host_cpu(float *interpolated, const float *coord, const float *wei
 void trajectory_voxelization_host(float *voxelize_dynamics, const float *coord, const float *weight,
                                   const int *dims, const float spacing, const int frame_nr,
                                   const int atom_nr, const float cutoff, const float sigma,
-                                  const int type_agg, int channels = 1);
+                                  const int type_agg, int channels = 1, int device_rows = 0);
 
 // In-place GPU variants: write directly into a caller-provided CUDA buffer.
 // This lets PyTorch allocate the output tensor and own its lifetime.

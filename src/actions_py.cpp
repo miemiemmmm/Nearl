@@ -478,6 +478,9 @@ class GridDestination {
 public:
   GridDestination(const py::object &out, const int *dims) {
     const int device = nearl_dlpack::current_device();
+    auto *active = get_global_device_context();
+    if (active && active->valid() && active->device() != device)
+      throw py::value_error("DeviceContext belongs to a different CUDA device");
     if (out.is_none()) {
       allocated_ = std::unique_ptr<nearl_dlpack::DeviceArray>(
           new nearl_dlpack::DeviceArray(std::vector<int64_t>{dims[0], dims[1], dims[2]}, device));
@@ -506,6 +509,27 @@ private:
   float *data_ = nullptr;
 };
 
+
+void density_channels_into(FloatInput xyz, FloatInput weights, IntInput grid, float spacing,
+                           float cutoff, float sigma, int agg, py::object out, int rows, int row) {
+  check_sigma(sigma);
+  check_aggregation(agg);
+  if (weights.ndim() != 2 || weights.shape(0) < 1 || weights.shape(0) > 8)
+    throw py::value_error("Expected one to eight flattened weight rows");
+  const int channels = weights.shape(0);
+  const int *dims =
+      check_grid(xyz.request(), weights.request(), grid.request(), true, spacing, cutoff, channels);
+  const int points = dims[0] * dims[1] * dims[2];
+  if (out.is_none() || row < 0 || row >= rows || rows > INT_MAX / channels / points)
+    throw py::value_error("Invalid CUDA output batch or row");
+  const int shape[] = {channels, rows, points};
+  GridDestination destination(out, shape);
+  const int frames = xyz.shape(0), atoms = xyz.shape(1);
+  const float *coords = xyz.data(), *columns = weights.data();
+  py::gil_scoped_release release;
+  trajectory_voxelization_host(destination.data() + row * points, coords, columns, dims, spacing,
+                               frames, atoms, cutoff, sigma, agg, channels, rows);
+}
 
 py::object do_voxelize_dlpack(FloatInput arr_coords, FloatInput arr_weights, IntInput grid_dims,
                               const float spacing, const float cutoff, const float sigma,
@@ -625,12 +649,15 @@ PYBIND11_MODULE(all_actions, m) {
               py::arg("dims"), py::arg("spacing"), py::arg("cutoff"), py::arg("type_obs"),
               py::arg("type_agg"), "Marching cubes algorithm to create a mesh from a 3D grid");
 
+  m.def("_density_channels_into", &density_channels_into);
   m.def("_density_channels", &density_channels);
   bind_action(m, "density_flow", &do_traj_voxelize, py::arg("traj"), py::arg("weights"),
               py::arg("grid_dims"), py::arg("spacing"), py::arg("cutoff"), py::arg("sigma"),
               py::arg("type_agg"), "Voxelize a trajectory");
   // Save the binding before Python callers can replace it.
   m.attr("_native_density_flow") = m.attr("density_flow");
+  m.attr("_native_frame_voxelize") = m.attr("frame_voxelize");
+  m.attr("_native_marching_observer") = m.attr("marching_observer");
 
   bind_action(m, "aggregate", &do_aggregation, py::arg("arr"), py::arg("type_agg"),
               "Aggregate the observable (nframes, ngridpoints) to a single frame (ngridpoints)");

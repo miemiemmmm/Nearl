@@ -118,3 +118,38 @@ To add a backend, subclass nearl.io.BaseWriter. Implement write_batch(batch)
 and optionally open(schema), flush() and close(). The schema maps output keys
 to feature instances. Read only their configuration. The main thread opens
 and closes the backend. A single worker handles write_batch with backpressure.
+
+PyTorch CUDA batches
+~~~~~~~~~~~~~~~~~~~~
+
+Use DLPackWriter with a CUDA build of Nearl and CUDA-enabled PyTorch. Choose
+the device before creating the writer and Featurizer. Keep the same device
+and a single CUDA consumer throughout the run.
+
+.. code-block:: python
+
+    from contextlib import closing
+    from nearl.io import DLPackWriter
+    from nearl.featurizer import Featurizer
+
+    engine = Featurizer(params, writer=DLPackWriter(batch_size=16))
+    # Register features, focus and loader as for MemoryWriter.
+    with closing(engine.iter_batches()) as batches:
+        for batch in batches:
+            grid = batch["density"]  # PyTorch CUDA tensor, also exports DLPack
+            train_step(grid)
+
+Each batch owns its storage. The next batch never overwrites it. Drop references
+after use to bound GPU memory. Holding a slice can retain the entire packed
+batch. As with MemoryWriter, run() retains all batches and indexing the writer
+concatenates them into a new allocation. Sample metadata stays on the CPU.
+
+Built-in voxelization, density and marching commands write into float32 CUDA
+storage and synchronize before returning. Compatible grouped densities share
+one coordinate upload when the shared query and batch density options are on.
+Custom run hooks still execute. Their numeric NumPy results are copied to the
+GPU and must have a consistent shape and PyTorch-supported dtype. Values are
+returned raw, including NaNs. Check finiteness in the consumer if needed.
+This path avoids host readback of supported grids. Small grids can still be
+faster with MemoryWriter and a batched upload. Compare on your workload with
+``python benchmarks/output.py --torch`` using the local build on PYTHONPATH.
