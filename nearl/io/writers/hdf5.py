@@ -68,10 +68,16 @@ class HDF5Writer(BaseWriter):
                 continue
             shape = batch[key].shape[1:]
             opts = {}
-            if self.chunk_rows == 1 and feature.outshape is None:
+            if (
+                self.chunk_rows == 1
+                and feature.outshape is None
+                and h5py.version.version_tuple[:2] >= (3, 8)
+            ):
                 opts["rdcc_nbytes"] = 1
             if self.compression is not None:
                 opts["compression"] = self.compression
+                if self.compression == "gzip" and feature.hdf_compress_level:
+                    opts["compression_opts"] = feature.hdf_compress_level
             elif feature.hdf_compress_level or feature.outshape is not None:
                 opts.update(
                     compression="gzip", compression_opts=feature.hdf_compress_level
@@ -87,6 +93,15 @@ class HDF5Writer(BaseWriter):
                 **opts,
             )
         self.stop = start
+
+    @staticmethod
+    def _cast_row(key, value):
+        # Feature.dump repairs infinities in the source dtype only when the
+        # same row contains NaN. Float32 grids use the batched check below.
+        if np.issubdtype(value.dtype, np.inexact) and np.isnan(value).any():
+            logging.getLogger(__name__).warning("Replacing NaNs in %s", key)
+            value = np.nan_to_num(value)
+        return value.astype(np.float32)
 
     def write_batch(self, batch):
         if self.stop is None:

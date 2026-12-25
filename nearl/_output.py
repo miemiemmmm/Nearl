@@ -117,7 +117,7 @@ class BatchOutputManager:
         value = np.asarray(result)
         if isinstance(self.writer, HDF5Writer) and value.dtype != np.float32:
             # HDF5 has always accepted mixed numeric scalar types.
-            value = value.astype(np.float32)
+            value = self.writer._cast_row(key, value)
         self._check_layout(key, value.shape, value.dtype)
         if key not in self.arrays:
             self.arrays[key] = np.empty((self.size, *value.shape), dtype=value.dtype)
@@ -145,8 +145,8 @@ class BatchOutputManager:
                 return self.take()
         return None
 
-    def take(self):
-        if self.column:
+    def take(self, *, discard_partial=False):
+        if self.column and not discard_partial:
             raise RuntimeError("Incomplete feature sample")
         count = len(self.locations)
         if not count:
@@ -182,15 +182,8 @@ class BatchOutputManager:
         with closing(self.writer), closing(batches):
             self.writer.open(self.schema)
             with closing(AsyncWriter(write, capacity=capacity)) as queue:
-                try:
-                    for batch in batches:
-                        if failed:
-                            break
-                        queue.submit(batch)
-                except Exception:
-                    # Keep completed rows but never publish a partial sample.
-                    if not failed and self.locations:
-                        self.column = 0
-                        queue.submit(self.take())
-                    raise
+                for batch in batches:
+                    if failed:
+                        break
+                    queue.submit(batch)
             self.writer.flush()

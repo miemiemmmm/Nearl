@@ -717,7 +717,7 @@ class Featurizer:
                     self._run_legacy()
                     return
             output = BatchOutputManager(self.FEATURESPACE, self.writer)
-            output.drain(self._pipeline(output), self._writer_capacity)
+            output.drain(self._batches(output), self._writer_capacity)
 
     def iter_batches(self):
         """Yield owned batches without retaining them or invoking a writer."""
@@ -727,9 +727,18 @@ class Featurizer:
         if self.writer is None or isinstance(self.writer, HDF5Writer):
             raise ValueError("Streaming requires an in-memory writer")
         with self.writer._session():
-            yield from self._pipeline(
-                BatchOutputManager(self.FEATURESPACE, self.writer)
-            )
+            yield from self._batches(BatchOutputManager(self.FEATURESPACE, self.writer))
+
+    def _batches(self, output):
+        try:
+            yield from self._pipeline(output)
+        except Exception:
+            # Producers have stopped. Publish only rows with all channels
+            # complete, then propagate the original error on the next pull.
+            batch = output.take(discard_partial=True)
+            if batch is not None:
+                yield batch
+            raise
 
     def _run_legacy(self):
         # Without a batch consumer the pipeline only submits to Feature.dump.
