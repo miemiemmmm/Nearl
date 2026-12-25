@@ -231,7 +231,7 @@ def main():
     parser.add_argument(
         "--mixed",
         action="store_true",
-        help="Replace the last density channel with a cumulative-weight observer",
+        help="Replace the last density channel with a cumulative-weight observer (use 8 channels for batching)",
     )
     parser.add_argument(
         "--float64",
@@ -242,6 +242,8 @@ def main():
     args = parser.parse_args()
     if min(args.dims, args.repeats, args.sites if args.sites is not None else 1) < 1:
         parser.error("dimensions, repeats and sites must be positive")
+    if args.mixed and args.channels < 2:
+        parser.error("--mixed requires at least two channels")
     if args.output and (args.output.exists() or args.output.is_symlink()):
         parser.error(f"Choose a fresh output path. Refusing to overwrite {args.output}")
     if os.getenv("NEARL_SHARED_QUERY") == "1":

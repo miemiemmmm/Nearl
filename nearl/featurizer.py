@@ -482,8 +482,13 @@ class Featurizer:
         elif isinstance(features, dict):
             for _, feature in features.items():
                 if config.verbose() or config.debug():
+                    cls = (
+                        feature.resolve()
+                        if isinstance(feature, FeatureSpec)
+                        else type(feature)
+                    )
                     log(
-                        f"{self.classname}: Registering the feature named: {_} from {type(feature).__name__} class"
+                        f"{self.classname}: Registering the feature named: {_} from {cls.__name__} class"
                     )
                 self.register_feature(feature)
 

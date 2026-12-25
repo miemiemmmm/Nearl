@@ -569,7 +569,8 @@ def test_density_fallback_respects_native_hook_and_single_task_capacity(monkeypa
 
     monkeypatch.setattr(PrefetchBuffer, "put", track)
     _pipeline(_channels(), systems=("a",))._produce_tasks(PrefetchBuffer(capacity=100))
-    assert queued and not any(isinstance(item, list) for item in queued)
+    assert len(queued) == len(_channels()) * len(list(_samples(("a",))))
+    assert all(type(item) is tuple and isinstance(item[0], Feature) for item in queued)
 
 
 def test_density_hook_before_commands_import():
@@ -752,3 +753,41 @@ def test_density_plan_checks_grid_shape_and_memory_limit(monkeypatch):
     for channel, _ in group:
         channel.dims[:] = [2**22, 2**22, 2**22]
     assert not can_batch_density(group)
+
+
+def test_mixed_plan_order_without_cuda(monkeypatch):
+    from types import ModuleType
+
+    from nearl import commands
+    from nearl._execution import ExecutionPlan, execute
+
+    backend = ModuleType("test_backend")
+    backend.density_flow = backend._native_density_flow = lambda *args: pytest.fail(
+        "missed batch"
+    )
+    calls = []
+
+    def batched(coords, weights, *args):
+        calls.append(tuple(weights[:, 0]))
+        return weights[:, 0].copy()
+
+    backend._density_channels = batched
+    monkeypatch.setattr(commands, "all_actions", backend)
+    monkeypatch.setenv("NEARL_BATCH_DENSITY", "1")
+    channels = [DensityFlow(dims=1, spacing=1, sigma=1, cutoff=2) for _ in range(9)]
+    channels[4] = _channels()["observer"]
+
+    def observe(coords, weights):
+        calls.append("observer")
+        return weights
+
+    monkeypatch.setattr(channels[4], "run", observe)
+    coords = np.ones((1, 1, 3), dtype=np.float32)
+    row = [(coords, np.array([i], dtype=np.float32)) for i in range(9)]
+    results = []
+    execute(
+        list(ExecutionPlan(channels).tasks(row)),
+        lambda f, result: results.append((f, result.item())),
+    )
+    assert calls == [(0, 1, 2, 3), "observer", (5, 6, 7, 8)]
+    assert results == list(zip(channels, range(9)))

@@ -17,6 +17,7 @@ import sys
 CORE_MODULES = (
     "nearl.commands",
     "nearl.features",
+    "nearl.plugins",
     "nearl.featurizer",
     "nearl.io",
     "nearl.utils",

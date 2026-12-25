@@ -39,12 +39,14 @@ def test_local_registry():
         registry.register(" ")(Descriptor)
 
 
-def test_plugin_registration_preserves_class_and_legacy_hooks():
-    @register_feature("tests.descriptor")
-    class Descriptor(features.Feature):
-        def hook(self, engine):
-            self.engine = engine
+class DescriptorWithHook(features.Feature):
+    def hook(self, engine):
+        self.engine = engine
 
+
+def test_plugin_registration_preserves_class_and_legacy_hooks():
+    Descriptor = register_feature("tests.descriptor")(DescriptorWithHook)
+    assert Descriptor is DescriptorWithHook
     engine = Featurizer(dict(dimensions=8, spacing=1, cutoff=2, device_context=False))
     engine.register_features({"plugin": FeatureSpec("tests.descriptor", outkey="d")})
     (plugin,) = engine.FEATURESPACE
