@@ -42,13 +42,29 @@ __global__ void coordi_interp_global(const float *coord, float *interpolated, in
 }
 
 
-// A visited box has positive extents. Compute both quotients independently
-// and recover the remainders without a third, dependent division.
-__device__ __forceinline__ int3 box_offset(unsigned int index, unsigned int ny, unsigned int nz) {
-  const unsigned int plane = index / (ny * nz);
-  const unsigned int row = index / nz;
-  return make_int3(plane, row - plane * ny, index - row * nz);
-}
+// A thread visits many lattice points in a large cutoff box. Precompute
+// both scaled reciprocals once and recover the remainders without a third division.
+template <bool Large> struct BoxIndex {
+  unsigned ny, nz, inv_plane = 0, inv_row = 0;
+
+  __device__ BoxIndex(unsigned y, unsigned z, int count) : ny(y), nz(z) {
+    // Only positive, non-empty boxes are visited. With divisor d and index i,
+    // ceil(2^32 / d) overestimates the scaled quotient by less than i / 2^32.
+    // When i*d < 2^32 this is less than 1/d, so truncation is exact.
+    if constexpr (Large) {
+      if (count > 0 && z > 1 && static_cast<unsigned long long>(count) * y * z <= (1ull << 32)) {
+        inv_plane = 0xffffffffu / (y * z) + 1;
+        inv_row = 0xffffffffu / z + 1;
+      }
+    }
+  }
+
+  __device__ int3 offset(unsigned index) const {
+    const unsigned plane = inv_plane ? __umulhi(index, inv_plane) : index / (ny * nz);
+    const unsigned row = inv_row ? __umulhi(index, inv_row) : index / nz;
+    return make_int3(plane, row - plane * ny, index - row * nz);
+  }
+};
 
 /**
  * @brief Per-frame Gaussian density voxelization using one CUDA block per atom.
@@ -70,6 +86,7 @@ __device__ __forceinline__ int3 box_offset(unsigned int index, unsigned int ny, 
  * its weight, which is why sum(grid) == sum(weights) holds for interior atoms
  * and not for edge ones. Clip the two boxes separately to preserve that.
  */
+template <bool Large>
 __global__ void frame_interp_global(const float *coords_frame, const float *weights_frame,
                                     float *interpolated_frame, int3 dims, const float spacing,
                                     const float cutoff, const float sigma, const int atom_nr) {
@@ -123,8 +140,9 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
   const int n_nz = nhi_z - nlo_z + 1;
   const int norm_box_nr = (n_nx > 0 && n_ny > 0 && n_nz > 0) ? n_nx * n_ny * n_nz : 0;
 
+  const BoxIndex<Large> norm_idx(n_ny, n_nz, norm_box_nr);
   for (int bid = tid; bid < norm_box_nr; bid += num_threads) {
-    const int3 offset = box_offset(bid, n_ny, n_nz);
+    const int3 offset = norm_idx.offset(bid);
     x = nlo_x + offset.x;
     y = nlo_y + offset.y;
     z = nlo_z + offset.z;
@@ -175,8 +193,9 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
   const int s_nz = shi_z - slo_z + 1;
   const int scatter_box_nr = (s_nx > 0 && s_ny > 0 && s_nz > 0) ? s_nx * s_ny * s_nz : 0;
 
+  const BoxIndex<Large> scatter_idx(s_ny, s_nz, scatter_box_nr);
   for (int bid = tid; bid < scatter_box_nr; bid += num_threads) {
-    const int3 offset = box_offset(bid, s_ny, s_nz);
+    const int3 offset = scatter_idx.offset(bid);
     x = slo_x + offset.x;
     y = slo_y + offset.y;
     z = slo_z + offset.z;
@@ -205,8 +224,13 @@ static void launch_frame_interp(const float *coords, const float *weights, float
   // after its initial additions of zero.
   static_assert(BLOCK_SIZE == 256);
   const int threads = cutoff <= 2 * spacing ? 64 : BLOCK_SIZE;
-  frame_interp_global<<<blocks, threads, threads * sizeof(float), stream>>>(
-      coords, weights, output, dims, spacing, cutoff, sigma, atoms);
+  // Amortize reciprocal setup only for boxes spanning several block iterations.
+  if (cutoff >= 6 * spacing)
+    frame_interp_global<true><<<blocks, threads, threads * sizeof(float), stream>>>(
+        coords, weights, output, dims, spacing, cutoff, sigma, atoms);
+  else
+    frame_interp_global<false><<<blocks, threads, threads * sizeof(float), stream>>>(
+        coords, weights, output, dims, spacing, cutoff, sigma, atoms);
 }
 
 /**

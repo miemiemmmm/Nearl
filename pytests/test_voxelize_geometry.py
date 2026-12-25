@@ -426,3 +426,45 @@ def test_normalization_across_warp_and_block_boundaries(cutoff):
     weights = np.array([1, -0.75, 2, -1.5, 5, 0], dtype=np.float32)
     args = coords, weights, dims, 1.0, cutoff, 0.875
     assert rel_diff(oracle(*args), voxelize(*args)) < RTOL
+
+
+@requires_extension
+@pytest.mark.parametrize(
+    "dims,coord,radius",
+    [
+        ((19, 13, 1), (8, 6, 0), 8),
+        ((17, 15, 11), (-8, 6, 0), 8),
+        ((17, 15, 11), (-4, 6, 0), 8),
+        ((85, 85, 85), (42, 42, 42), 42),
+        ((13, 14, 17), (30, 2, 0), 8),
+        ((42, 43, 44), (20, 20, 20), 20),
+        ((66, 65, 67), (32.5, 32, 32.25), 32),
+        ((12, 14, 16), (0.5, 0.5, 0.5), 42),
+        ((12, 14, 16), (0, 0, 0), 42),
+    ],
+)
+def test_large_cutoff_indexing(dims, coord, radius):
+    args = [coord], [1.5], dims, 1.0, float(radius), radius / 3
+    assert rel_diff(oracle(*args), voxelize(*args)) < RTOL
+
+
+@requires_extension
+@pytest.mark.parametrize("channels", [4, 7, 8])
+def test_large_density_channels_against_oracle(channels):
+    from nearl import all_actions as cuda
+
+    xyz = np.array(
+        [
+            [[1, 2, 3], [4, 3, 5], [PLACEHOLDER] * 3],
+            [[0, 0, 0], [1, 1, 1], [1.5, 2, 3]],
+        ],
+        np.float32,
+    )
+    weights = np.arange(channels * 6, dtype=np.float32).reshape(channels, 6) - 5
+    weights[::2, 0] = 0
+    weights[1] = 0
+    args = ((17, 18, 19), 0.375, 3.0, 1.0)
+    actual = cuda._density_channels(xyz, weights, *args, 1)
+    for result, column in zip(actual, weights):
+        grids = [oracle(c, w, *args) for c, w in zip(xyz, column.reshape(2, 3))]
+        assert rel_diff(np.mean(grids, axis=0), result) < RTOL
