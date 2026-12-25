@@ -857,7 +857,8 @@ def test_device_batches(monkeypatch, threads):
     np.testing.assert_array_equal(writer["tight"].cpu().numpy(), host["tight"])
 
 
-def test_density_channels_device_stride():
+@pytest.mark.parametrize("cutoff", [2.0, 6.0])
+def test_density_channels_device_stride(cutoff):
     cuda = pytest.importorskip("nearl.all_actions")
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
@@ -865,7 +866,7 @@ def test_density_channels_device_stride():
     dims = np.array([4, 5, 6], dtype=np.int32)
     coords = np.array([[[1, 2, 3]], [[2, 2, 2]]], dtype=np.float32)
     weights = np.arange(8, dtype=np.float32).reshape(4, 2)
-    args = (coords, weights, dims, 1.0, 2.0, 1.0, 1)
+    args = (coords, weights, dims, 1.0, cutoff, 1.0, 1)
     target = torch.full((4, 3, *dims), -99.0, device="cuda")
     for row in (-1, 3):
         with pytest.raises(ValueError):
@@ -874,7 +875,9 @@ def test_density_channels_device_stride():
         cuda._density_channels_into(*args, target, 2, 0)
     cuda._density_channels_into(*args, target, 3, 1)
     np.testing.assert_array_equal(target[:, [0, 2]].cpu().numpy(), -99.0)
-    expected = cuda._density_channels(*args)
+    expected = np.stack(
+        [cuda.density_flow(coords, column, *args[2:]).ravel() for column in weights]
+    )
     np.testing.assert_allclose(
         target[:, 1].reshape(4, -1).cpu().numpy(), expected, rtol=1e-6, atol=1e-6
     )
