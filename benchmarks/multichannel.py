@@ -278,6 +278,7 @@ def main():
         env={
             k: os.getenv(k)
             for k in (
+                "NEARL_NATIVE_CHEM",
                 "NEARL_NVTX",
                 "NEARL_SHARED_QUERY",
                 "NEARL_QUERY_THREADS",

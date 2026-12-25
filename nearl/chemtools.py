@@ -148,6 +148,96 @@ def traj_to_obmol(trajectory, frame_index=0):
     return mol
 
 
+_ORIGINAL_BUILD = _build_obmol
+_ORIGINAL_CONVERT = traj_to_obmol
+_NATIVE_METHODS = (
+    "IsAromatic",
+    "IsInRing",
+    "GetHyb",
+    "IsHbondDonor",
+    "IsHbondAcceptor",
+)
+
+
+def _binding_hooks():
+    return (
+        ob.OBMol,
+        ob.OBAtom,
+        ob.OBMolAtomIter,
+        *(
+            getattr(ob.OBAtom, name, None)
+            for name in (*_NATIVE_METHODS, "SetAtomicNum", "SetVector")
+        ),
+        *(
+            getattr(ob.OBMol, name, None)
+            for name in (
+                "BeginModify",
+                "NewAtom",
+                "AddBond",
+                "EndModify",
+                "SetDimension",
+                "PerceiveBondOrders",
+            )
+        ),
+    )
+
+
+_BINDINGS = _binding_hooks()
+
+
+def _standard_bindings():
+    # Also reject user wrappers installed before this module was imported.
+    return (
+        _build_obmol is _ORIGINAL_BUILD
+        and traj_to_obmol is _ORIGINAL_CONVERT
+        and _binding_hooks() == _BINDINGS
+        and all(
+            getattr(f, "__module__", None)
+            in ("openbabel.openbabel", "openbabel._openbabel")
+            for f in _BINDINGS
+        )
+    )
+
+
+def _native_labels(trajectory, frame_index, key):
+    from threading import get_ident
+
+    from .features import Feature
+
+    scope = Feature._topology_cache.get(get_ident())
+    if not scope or scope.get("native") is None or not _standard_bindings():
+        return None
+    top, _, numbers = scope["columns"]
+    if (
+        top is not trajectory.top
+        or getattr(trajectory, _OBMOL_CACHE_ATTR, None) is not None
+    ):
+        return None
+    previous = scope.get("labels")
+    if previous is not None and previous[0] == key and previous[1] is top:
+        return previous[2]
+    if not len(numbers) or numbers.min() < 0 or numbers.max() > 118:
+        return None
+    bonds = getattr(top, "bond_indices", None)
+    if not isinstance(bonds, np.ndarray) or bonds.ndim != 2 or bonds.shape[1] != 2:
+        return None
+    coords = trajectory.xyz[frame_index]
+    if np.shape(coords) != (len(numbers), 3):
+        return None
+    if bonds.size and (
+        bonds.min() < 0
+        or bonds.max() >= len(numbers)
+        or np.any(bonds[:, 0] == bonds[:, 1])
+    ):
+        return None
+    rows = scope["native"].labels(numbers, coords, bonds)
+    labels = dict(zip(_NATIVE_METHODS, rows))
+    # Keep speculative columns private. Only requested properties enter
+    # the public trajectory cache, which can later see a mutable SWIG mol.
+    scope["labels"] = (key, top, labels)
+    return labels
+
+
 _LABEL_CACHE_ATTR = "_nearl_label_cache"
 
 
@@ -166,10 +256,17 @@ def _label_atoms(trajectory, method, frame_index=0):
     if cached is not None and cached[0] == key and method in cached[1]:
         return cached[1][method].copy()
 
-    mol = traj_to_obmol(trajectory, frame_index)
-    labels = np.array(
-        [getattr(atom, method)() for atom in ob.OBMolAtomIter(mol)], dtype=np.float32
-    )
+    native = None
+    if method in _NATIVE_METHODS and os.getenv("NEARL_NATIVE_CHEM") == "1":
+        native = _native_labels(trajectory, frame_index, key)
+    if native is None:
+        mol = traj_to_obmol(trajectory, frame_index)
+        labels = np.array(
+            [getattr(atom, method)() for atom in ob.OBMolAtomIter(mol)],
+            dtype=np.float32,
+        )
+    else:
+        labels = native[method].copy()
     if len(labels) != trajectory.top.n_atoms:
         raise ValueError(
             f"OpenBabel returned {len(labels)} atoms for a topology of "

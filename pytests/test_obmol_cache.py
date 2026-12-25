@@ -270,3 +270,116 @@ def test_a_trajectory_that_rejects_attributes_still_labels_correctly(traj):
     fixed = Fixed(traj)
     assert np.array_equal(label_aromaticity(fixed), label_aromaticity(traj))
     assert not hasattr(fixed, chemtools._LABEL_CACHE_ATTR)
+
+
+def test_native_labels_follow_topology_and_coordinates(monkeypatch, two_frames):
+    from nearl.features import Feature
+
+    monkeypatch.setenv("NEARL_NATIVE_CHEM", "1")
+    chem_actions = pytest.importorskip("nearl.chem_actions")
+
+    top = two_frames.top
+    ids, numbers = chem_actions.columns(top)
+    np.testing.assert_array_equal(ids, [a.resid for a in top.atoms])
+    np.testing.assert_array_equal(numbers, [a.atomic_number for a in top.atoms])
+    calls = []
+    original = chem_actions.labels
+
+    def track(*args):
+        calls.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(chem_actions, "labels", track)
+    with Feature._cache_scope():
+        Feature().cache(two_frames)
+        for frame in (0, 1):
+            mol = chemtools._build_obmol(two_frames, frame)
+            for fun, method in zip(
+                LABELLERS,
+                ["IsAromatic", "IsInRing", "GetHyb", "IsHbondDonor", "IsHbondAcceptor"],
+            ):
+                expected = [
+                    getattr(a, method)() for a in chemtools.ob.OBMolAtomIter(mol)
+                ]
+                labels = fun(two_frames, frame)
+                np.testing.assert_array_equal(labels, expected)
+                labels[:] = -1
+                np.testing.assert_array_equal(fun(two_frames, frame), expected)
+    assert len(calls) == 2
+
+
+def test_native_label_input_validation():
+    chem_actions = pytest.importorskip("nearl.chem_actions")
+
+    with pytest.raises(ValueError):
+        chem_actions.labels([6], np.zeros((2, 3)), [[0, 1]])
+    with pytest.raises(ValueError):
+        chem_actions.labels([6], np.zeros((1, 3)), [[0, 1]])
+
+
+def test_native_labels_do_not_mask_edits_to_public_molecule(monkeypatch, traj):
+    pytest.importorskip("nearl.chem_actions")
+    from nearl.features import Feature
+
+    monkeypatch.setenv("NEARL_NATIVE_CHEM", "1")
+    with Feature._cache_scope():
+        Feature().cache(traj)
+        label_aromaticity(traj)
+    mol = traj_to_obmol(traj)
+    mol.GetAtom(TAIL + 1).SetAtomicNum(8)
+    expected = [atom.IsHbondAcceptor() for atom in chemtools.ob.OBMolAtomIter(mol)]
+    assert expected[TAIL]
+    np.testing.assert_array_equal(label_hbond_acceptor(traj), expected)
+
+
+def test_native_topology_replacement(tmp_path, monkeypatch, traj):
+    pytest.importorskip("nearl.chem_actions")
+    from nearl.features import Feature
+
+    monkeypatch.setenv("NEARL_NATIVE_CHEM", "1")
+    with Feature._cache_scope():
+        feature = Feature()
+        feature.cache(traj)
+        assert not label_hbond_acceptor(traj)[TAIL]
+        traj.top = _write(tmp_path, "variant.pdb", _pdb(tail=("O", "HOH", "O"))).top
+        feature.cache(traj)
+        assert label_hbond_acceptor(traj)[TAIL]
+
+
+def test_native_chem_honors_swig_hook_after_first_label(monkeypatch, traj):
+    pytest.importorskip("nearl.chem_actions")
+    from nearl.features import Feature
+
+    monkeypatch.setenv("NEARL_NATIVE_CHEM", "1")
+    with Feature._cache_scope():
+        Feature().cache(traj)
+        label_aromaticity(traj)
+        monkeypatch.setattr(chemtools.ob.OBAtom, "IsHbondDonor", lambda self: True)
+        np.testing.assert_array_equal(label_hbond_donor(traj), np.ones(N_ATOMS))
+
+
+def test_native_chem_extra_coordinates_follow_public_builder(monkeypatch, traj):
+    from types import SimpleNamespace
+
+    from nearl.features import Feature
+
+    monkeypatch.setenv("NEARL_NATIVE_CHEM", "1")
+    extra = SimpleNamespace(
+        top=traj.top, xyz=np.pad(traj.xyz, ((0, 0), (0, 1), (0, 0)))
+    )
+    with Feature._cache_scope():
+        Feature().cache(extra)
+        np.testing.assert_array_equal(label_aromaticity(extra), label_aromaticity(traj))
+
+
+def test_native_chem_is_optional_for_mass(monkeypatch, traj):
+    import sys
+
+    from nearl.features import Feature, Mass
+
+    monkeypatch.setenv("NEARL_NATIVE_CHEM", "1")
+    monkeypatch.setitem(sys.modules, "nearl.chemtools", None)
+    with Feature._cache_scope():
+        mass = Mass()
+        mass.cache(traj)
+        assert mass.cached_array.shape == (N_ATOMS,)

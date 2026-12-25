@@ -52,3 +52,11 @@ clean:
 
 
 
+
+# Optional local build. Use the same headers, library and C++ ABI as the SWIG module.
+OPENBABEL_ROOT ?= $(shell python3 -c "import openbabel, pathlib; print(pathlib.Path(openbabel.__file__).parent)")
+CHEM_CXXFLAGS ?=
+chem_actions: chem_actions.cpp
+	$(CC) $(PYFLAGS) -O3 -std=c++17 -shared -fPIC $(CHEM_CXXFLAGS) \
+	    -I$(OPENBABEL_ROOT)/include/openbabel3 $< -o $@.so \
+	    -L$(OPENBABEL_ROOT)/lib -Wl,-rpath,$(OPENBABEL_ROOT)/lib -lopenbabel
