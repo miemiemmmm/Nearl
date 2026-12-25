@@ -54,11 +54,12 @@ def test_host_probe_consumes_shared_queries(monkeypatch):
             yield (seen.append((center, f)) for f in features)
 
     monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
+    # Load production imports before replacing the lazy query dependency.
+    script = Path(__file__).parents[1] / "benchmarks/multichannel.py"
+    bench = runpy.run_path(str(script))
     monkeypatch.setitem(
         sys.modules, "nearl._shared", SimpleNamespace(window_rows=window_rows)
     )
-    script = Path(__file__).parents[1] / "benchmarks/multichannel.py"
-    bench = runpy.run_path(str(script))
     traj = SimpleNamespace(top=None, xyz=None)
     bench["query"]([1, 2], traj, [3, 4])
     assert seen == [(3, 1), (3, 2), (4, 1), (4, 2)]
@@ -96,3 +97,22 @@ def test_pipeline_probe_writes_finite_grids(tmp_path, monkeypatch):
     row = bench["measure"](args, tmp_path / "output.h5")
     assert row["output_bytes"] > 0
     assert row["observers"] == 2
+
+
+def test_report_records_query_threads(monkeypatch, tmp_path):
+    import json
+    import sys
+
+    script = Path(__file__).parents[1] / "benchmarks/multichannel.py"
+    bench = runpy.run_path(str(script))
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(bench["Feature"], "_topology_cache", {})
+    monkeypatch.setenv("NEARL_QUERY_THREADS", "4")
+    monkeypatch.setitem(bench["main"].__globals__, "command", lambda *args: "")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(script), "--sites", "1", "--repeats", "1", "--output", str(output)],
+    )
+    bench["main"]()
+    assert json.loads(output.read_text())["env"]["NEARL_QUERY_THREADS"] == "4"

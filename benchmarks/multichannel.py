@@ -280,6 +280,7 @@ def main():
             for k in (
                 "NEARL_NVTX",
                 "NEARL_SHARED_QUERY",
+                "NEARL_QUERY_THREADS",
                 "OMP_NUM_THREADS",
                 "OPENBLAS_NUM_THREADS",
                 "MKL_NUM_THREADS",
