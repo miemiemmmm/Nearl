@@ -254,7 +254,8 @@ def test_batch_options_and_residue_mode(tmp_path):
 
 
 @pytest.mark.parametrize("values", [(8.0, 12.0), (12.0, 8.0)])
-def test_stepping_crosses_clamp(values):
+@pytest.mark.parametrize("device", [False, True])
+def test_stepping_crosses_clamp(values, device):
     from nearl.features import LabelStepping
 
     class Step(LabelStepping):
@@ -264,13 +265,24 @@ def test_stepping_crosses_clamp(values):
         def cache(self, trajectory):
             self.base_value = np.float64(values[int(trajectory.identity)])
 
-    writer = MemoryWriter(batch_size=3)
+    if device:
+        from nearl.io import DLPackWriter
+
+        torch = pytest.importorskip("torch")
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA required")
+        writer = DLPackWriter(batch_size=3)
+    else:
+        writer = MemoryWriter(batch_size=3)
     e = engine(writer)
     e.register_feature(Step())
     e.run()
-    assert writer["step"].dtype == np.float64
+    labels = writer["step"]
+    if device:
+        labels = labels.cpu().numpy()
+    assert labels.dtype == np.float64
     np.testing.assert_array_equal(
-        writer["step"], np.repeat([min(v // 2, 5) for v in values], 4)
+        labels, np.repeat([min(v // 2, 5) for v in values], 4)
     )
 
 

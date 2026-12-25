@@ -18,8 +18,11 @@ device write instead of an exception.
 """
 
 import gc
+import os
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -407,3 +410,163 @@ def test_invalid_type_leaves_output_untouched(obs, agg):
             TRAJ, WEIGHTS_TRAJ, DIMS, SPACING, CUTOFF, obs, agg, out=out
         )
     assert torch.all(out == 17.0)
+
+
+@pytest.mark.skipif(
+    os.environ.get("NEARL_TEST_CUDA_OOM") != "1",
+    reason="Requires an idle, dedicated CUDA device with at most 8 GiB",
+)
+@pytest.mark.parametrize("channels", [4, 1])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_density_oom_recovery(channels, persistent, device_context):
+    """Run on a dedicated GPU because mem_get_info measures the entire device."""
+    if not persistent:
+        commands.finalize_context()
+    frames, atoms = 32767, 16
+    dims = np.array([32, 32, 64], dtype=np.int32)
+    coords = np.zeros((frames, atoms, 3), dtype=np.float32)
+    weights = np.ones((channels, frames * atoms), dtype=np.float32)
+    out = torch.ones((channels, 1, *dims), dtype=torch.float32, device="cuda")
+    mib = 1 << 20
+    free, total = torch.cuda.mem_get_info()
+    scratch = frames * int(np.prod(dims)) * 4
+    if total > 8192 * mib or not 256 * mib < free < scratch - 128 * mib:
+        pytest.skip("Need space for the inputs but not the trajectory grid")
+
+    for attempt in range(3):
+        before = torch.cuda.mem_get_info()[0]
+        with pytest.raises(RuntimeError, match="cudaErrorMemoryAllocation"):
+            if channels == 1:
+                commands.density_flow_dlpack(
+                    coords, weights[0], dims, 1.0, 2.0, 1.0, 1, out=out[0, 0]
+                )
+            else:
+                commands.all_actions._density_channels_into(
+                    coords, weights, dims, 1.0, 2.0, 1.0, 1, out, 1, 0
+                )
+        after = torch.cuda.mem_get_info()[0]
+        # A persistent context retains the first input allocation for reuse.
+        if not persistent or attempt > 0:
+            assert before - after < weights[0].nbytes
+
+    # The same process and caller-owned output must still work after an OOM.
+    weights.fill(0)
+    commands.density_flow_dlpack(
+        coords[:1], weights[0, :atoms], dims, 1.0, 2.0, 1.0, 1, out=out[0, 0]
+    )
+    assert torch.count_nonzero(out[0, 0]) == 0
+
+
+def _deferred_flow():
+    return commands.all_actions._dispatch_density_flow(
+        TRAJ, WEIGHTS_TRAJ, np.asarray(DIMS, dtype=np.int32), SPACING, CUTOFF, SIGMA, 1
+    )
+
+
+@pytest.mark.parametrize("operation", [*IDS, "group"])
+def test_pending_result_excludes_device_commands(device_context, operation):
+    # Finish GPU work without collecting the output. This checks ownership
+    # deterministically and avoids relying on the timing of an H2D transfer.
+    expected = CASES[3][1]()
+    grouped = operation == "group"
+    buffer = torch.full((4, 1, *DIMS) if grouped else DIMS, -7.0, device="cuda")
+    producer = LegacyProducer(buffer)
+    pending = _deferred_flow()
+    torch.cuda.synchronize()
+    try:
+        with pytest.raises(RuntimeError, match="previous CUDA result"):
+            if grouped:
+                commands.all_actions._density_channels_into(
+                    TRAJ,
+                    np.stack([WEIGHTS_TRAJ] * 4),
+                    np.asarray(DIMS, dtype=np.int32),
+                    SPACING,
+                    CUTOFF,
+                    SIGMA,
+                    1,
+                    producer,
+                    1,
+                    0,
+                )
+            else:
+                CASES[IDS.index(operation)][2](out=producer)
+        assert not producer.streams
+        assert torch.all(buffer == -7)
+    finally:
+        actual = pending.result()
+    assert_matches(expected, actual.reshape(DIMS))
+    # A cached result no longer owns the context.
+    assert_matches(expected, torch.from_dlpack(CASES[3][2]()))
+    np.testing.assert_array_equal(pending.result(), actual)
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_device_import_excludes_overlapping_calls_and_releases_on_error(
+    device_context, initialized
+):
+    if not initialized:
+        commands.finalize_context()
+    entered = threading.Event()
+    resume = threading.Event()
+
+    class PausedProducer:
+        def __dlpack_device__(self):
+            entered.set()
+            assert resume.wait(timeout=10)
+            raise ValueError("aborted import")
+
+        def __dlpack__(self, **kwargs):
+            raise AssertionError("unexpected export")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(CASES[3][2], out=PausedProducer())
+        try:
+            assert entered.wait(timeout=10)
+            if not initialized:
+                with pytest.raises(RuntimeError, match="CUDA"):
+                    commands.init_context()
+            for call in (_deferred_flow, CASES[0][2], commands.finalize_context):
+                with pytest.raises(RuntimeError, match="CUDA"):
+                    call()
+        finally:
+            resume.set()
+        with pytest.raises(ValueError, match="aborted import"):
+            future.result(timeout=10)
+    assert commands.context_valid() == initialized
+    assert_matches(CASES[3][1](), torch.from_dlpack(CASES[3][2]()))
+
+
+def test_abandoned_dispatch_releases_device_access(device_context):
+    pending = _deferred_flow()
+    del pending
+    gc.collect()
+    assert_matches(CASES[3][1](), torch.from_dlpack(CASES[3][2]()))
+
+
+def test_collect_on_another_thread_then_reuse_context(device_context):
+    expected = CASES[3][1]()
+    pending = _deferred_flow()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        actual = pool.submit(pending.result).result(timeout=10)
+    assert_matches(expected, actual.reshape(DIMS))
+    assert_matches(expected, torch.from_dlpack(CASES[3][2]()))
+
+
+def test_collect_before_custom_query_with_inherited_run(device_context):
+    from types import SimpleNamespace
+
+    from nearl.features import Feature
+    from nearl.featurizer import _run_prepared_tasks
+
+    class CustomQuery(Feature):
+        def query(self):
+            CASES[3][2]()
+            return COORDS, WEIGHTS_FRAME
+
+    feature = CustomQuery(dims=DIMS, spacing=SPACING, cutoff=CUTOFF, sigma=SIGMA)
+    tasks = [(feature, ()), (feature, ())]
+    results = _run_prepared_tasks(
+        SimpleNamespace(FRAMESLICES=[slice(None)]), tasks, [(0, 0)] * 2
+    )
+    for result in results:
+        assert_matches(CASES[0][1](), result)

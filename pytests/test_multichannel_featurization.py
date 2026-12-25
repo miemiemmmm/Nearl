@@ -62,8 +62,9 @@ def _channels():
     return channels
 
 
-def _pipeline(channels, outfile="", systems=("a", "b"), threads=1):
+def _pipeline(channels, outfile="", systems=("a", "b"), threads=1, writer=None):
     engine = Featurizer(
+        writer=writer,
         parms=dict(
             dimensions=8,
             spacing=1.0,
@@ -74,7 +75,7 @@ def _pipeline(channels, outfile="", systems=("a", "b"), threads=1):
             producer_threads=threads,
             device_context=False,
             **({"outfile": outfile} if outfile else {}),
-        )
+        ),
     )
     for feature in channels.values():
         engine.register_feature(feature)
@@ -791,3 +792,158 @@ def test_mixed_plan_order_without_cuda(monkeypatch):
     )
     assert calls == [(0, 1, 2, 3), "observer", (5, 6, 7, 8)]
     assert results == list(zip(channels, range(9)))
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_device_batches(monkeypatch, threads):
+    from nearl import commands
+    from nearl.io import DLPackWriter, MemoryWriter
+
+    pytest.importorskip("nearl.all_actions")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    def engine(writer):
+        group = _channels()
+        from nearl.features import AtomicNumber
+
+        group["static"] = AtomicNumber(outkey="static")
+        group["tight"].run = lambda *args: np.array([4, 7], dtype=np.int32)[::-1]
+        group["limited"].run = lambda *args: 16777217.0
+        return _pipeline(
+            group, systems=("a", "b")[:threads], threads=threads, writer=writer
+        )
+
+    host = MemoryWriter(batch_size=3)
+    engine(host).run()
+    pointers = []
+    original = commands.density_flow_dlpack
+
+    def track(*args, **kwargs):
+        grid = original(*args, **kwargs)
+        pointers.append(grid.data_ptr())
+        return grid
+
+    monkeypatch.setattr(commands, "density_flow_dlpack", track)
+    writer = DLPackWriter(batch_size=3)
+    stream = engine(writer)
+    batches = list(stream.iter_batches())
+    assert [len(b.sample_ids) for b in batches] == (
+        [3, 1] if threads == 1 else [3, 3, 2]
+    )
+    assert not writer.batches
+
+    def locations(b):
+        return zip(b.trajectory_ids, b.frame_indices, b.observer_indices)
+
+    refs = {
+        loc: (ref, i) for ref in host.batches for i, loc in enumerate(locations(ref))
+    }
+    for batch in batches:
+        assert batch["limited"].dtype == torch.float64
+        for key in batch.arrays:
+            expected = np.stack(
+                [ref[key][i] for ref, i in (refs[loc] for loc in locations(batch))]
+            )
+            value = batch[key]
+            assert value.is_cuda and value.is_contiguous()
+            assert torch.from_dlpack(value).data_ptr() == value.data_ptr()
+            np.testing.assert_allclose(
+                value.cpu().numpy(), expected, rtol=1e-6, atol=1e-6
+            )
+        assert all(row.data_ptr() in pointers for row in batch["element"])
+    stream.run()
+    np.testing.assert_array_equal(writer["tight"].cpu().numpy(), host["tight"])
+
+
+def test_density_channels_device_stride():
+    cuda = pytest.importorskip("nearl.all_actions")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    dims = np.array([4, 5, 6], dtype=np.int32)
+    coords = np.array([[[1, 2, 3]], [[2, 2, 2]]], dtype=np.float32)
+    weights = np.arange(8, dtype=np.float32).reshape(4, 2)
+    args = (coords, weights, dims, 1.0, 2.0, 1.0, 1)
+    target = torch.full((4, 3, *dims), -99.0, device="cuda")
+    for row in (-1, 3):
+        with pytest.raises(ValueError):
+            cuda._density_channels_into(*args, target, 3, row)
+    with pytest.raises(ValueError):
+        cuda._density_channels_into(*args, target, 2, 0)
+    cuda._density_channels_into(*args, target, 3, 1)
+    np.testing.assert_array_equal(target[:, [0, 2]].cpu().numpy(), -99.0)
+    expected = cuda._density_channels(*args)
+    np.testing.assert_allclose(
+        target[:, 1].reshape(4, -1).cpu().numpy(), expected, rtol=1e-6, atol=1e-6
+    )
+
+
+def test_device_group_lifetime_and_hooks(monkeypatch):
+    import weakref
+
+    from nearl import commands
+    from nearl.io import DLPackWriter, MemoryWriter
+
+    cuda = pytest.importorskip("nearl.all_actions")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
+    monkeypatch.setenv("NEARL_BATCH_DENSITY", "1")
+
+    def engine(writer):
+        group = {
+            str(i): DensityFlow(weight_type="atomic_number", outkey=str(i))
+            for i in range(4)
+        }
+        return _pipeline(group, systems=("a",), writer=writer)
+
+    host = MemoryWriter(batch_size=2)
+    engine(host).run()
+    writer = DLPackWriter(batch_size=2)
+    stream = engine(writer)
+    calls = []
+    original = cuda._density_channels_into
+
+    def track(*args):
+        if len(calls) == 2:
+            assert previous() is None
+        calls.append(args[-1])
+        original(*args)
+
+    monkeypatch.setattr(cuda, "_density_channels_into", track)
+    iterator = stream.iter_batches()
+    first = next(iterator)
+    previous = weakref.ref(first)
+    del first
+    second = next(iterator)
+    iterator.close()
+    assert calls == [0, 1, 0, 1]
+    for key in second.arrays:
+        np.testing.assert_allclose(
+            second[key].cpu().numpy(), host[key][2:], rtol=1e-6, atol=1e-6
+        )
+
+    def custom(*args):
+        return np.full((8, 8, 8), 17.0, dtype=np.float32)
+
+    monkeypatch.setattr(commands, "density_flow", custom)
+    stream.run()
+    np.testing.assert_array_equal(writer["0"].cpu().numpy(), 17.0)
+
+    scale = torch.ones((), device="cuda", requires_grad=True)
+    loss = (scale * second["0"]).sum()
+    second["1"].div_(2)
+    loss.backward()
+    torch.testing.assert_close(scale.grad, second["0"].sum())
+
+    monkeypatch.setattr(commands, "density_flow", commands._DENSITY_FLOW)
+
+    def intercepted(*args, **kwargs):
+        raise RuntimeError("DLPack command intercepted")
+
+    monkeypatch.setattr(commands, "density_flow_dlpack", intercepted)
+    with pytest.raises(RuntimeError, match="DLPack command intercepted"):
+        stream.run()

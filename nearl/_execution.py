@@ -48,10 +48,13 @@ class ExecutionPlan:
             index += 1
 
 
-def execute(item, submit):
+def execute(item, submit, device=None):
     """Run a single task or an atomic multi-producer sample on the CUDA consumer."""
     for task in item if isinstance(item, list) else (item,):
-        if isinstance(task, _DensityBatch):
+        if isinstance(task, _DensityBatch) and device is not None:
+            if can_batch_density(task) and device.density_into(task):
+                continue
+        elif isinstance(task, _DensityBatch):
             with nvtx_range("density.batch", category="compute"):
                 grids = density_batch(task)
             if grids is not None:
@@ -60,5 +63,8 @@ def execute(item, submit):
                 continue
         for feature, queried in task if isinstance(task, _DensityBatch) else (task,):
             with nvtx_range("feature.run", category="compute"):
+                if device is not None:
+                    device.run_into(feature, queried)
+                    continue
                 result = feature.run(*queried)
             submit(feature, result)

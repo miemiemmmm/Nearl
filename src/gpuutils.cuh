@@ -18,6 +18,10 @@
 // Python as RuntimeError.
 namespace nearl_cuda {
 inline void check_failed(cudaError_t err, const char *expr, const char *file, int line) {
+  // Report an allocation failure once. A later CUDA_CHECK_KERNEL must
+  // not mistake the stale allocation error for a new launch failure.
+  if (err == cudaErrorMemoryAllocation)
+    (void)cudaGetLastError();
   std::ostringstream msg;
   msg << "CUDA error at " << file << ":" << line << " in `" << expr
       << "`: " << cudaGetErrorName(err) << " - " << cudaGetErrorString(err);
@@ -65,6 +69,7 @@ public:
   void finalize();
 
   bool valid() const { return initialized_; }
+  int device() const { return device_; }
 
   cudaStream_t stream() const { return stream_; }
 

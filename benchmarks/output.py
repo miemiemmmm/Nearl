@@ -1,7 +1,7 @@
 """Interleave output backends for the same seeded eight-channel pipeline.
 
 Run with PYTHONPATH=. after building the CUDA and host extensions.
-All paths check finite values before output. Readback is outside timing.
+File paths check finite values before output. CUDA comparisons check after timing. Readback is outside timing.
 """
 
 import argparse
@@ -35,8 +35,12 @@ def measure(args, mode, path):
         params["outfile"] = str(path)
         writer = None
     else:
-        if mode == "memory":
+        if mode in ("memory", "upload"):
             writer = MemoryWriter()
+        elif mode == "direct":
+            from nearl.io import DLPackWriter
+
+            writer = DLPackWriter()
         elif mode == "null":
             writer = NullWriter()
         else:
@@ -53,7 +57,8 @@ def measure(args, mode, path):
                 raise ValueError("Non-finite raw result")
             write(batch)
 
-        writer.write_batch = checked
+        if mode not in ("upload", "direct"):
+            writer.write_batch = checked
     engine = BenchmarkFeaturizer(params, writer=writer)
     engine.register_features(
         [DensityFlow(weight_type=w, agg="mean", outkey=w) for w in PROPERTIES]
@@ -62,6 +67,28 @@ def measure(args, mode, path):
     engine.register_trajloader(
         TrajectoryLoader([(traj,)], trajtype=lambda t, **kw: t, trajids=[traj.identity])
     )
+    if mode in ("upload", "direct"):
+        import torch
+
+        batches = [
+            {
+                key: torch.as_tensor(value, device="cuda")
+                for key, value in batch.arrays.items()
+            }
+            for batch in engine.iter_batches()
+        ]
+        torch.cuda.synchronize()
+        row = dict(mode=mode, wall_s=perf_counter() - start)
+        arrays = {
+            key: np.concatenate([b[key].cpu().numpy() for b in batches])
+            for key in PROPERTIES
+        }
+        if not all(
+            np.isfinite(a).all() and a.shape == (len(centers),) + (args.dims,) * 3
+            for a in arrays.values()
+        ):
+            raise ValueError("Invalid CUDA output")
+        return row, arrays
     engine.run()
     row = dict(mode=mode, wall_s=perf_counter() - start)
     if path.exists():
@@ -98,8 +125,15 @@ def main():
     parser.add_argument("--sites", type=int, default=80)
     parser.add_argument("--dims", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=7)
+    parser.add_argument(
+        "--torch",
+        action="store_true",
+        help="Compare streamed NumPy upload with direct CUDA output",
+    )
     args = parser.parse_args()
     modes = ["legacy", "batch8", "batch32", "memory", "null", "reserve", "chunk8"]
+    if args.torch:
+        modes = ["upload", "direct"]
     if min(args.dims, args.sites, args.repeats) < 1:
         parser.error("Expected positive sizes and repeats")
     logging.getLogger("nearl").setLevel(logging.WARNING)

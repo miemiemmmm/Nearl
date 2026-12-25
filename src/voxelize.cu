@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <memory>
 
 #include "constants.h"
 #include "cpuutils.h"   // For gaussian_map
@@ -325,6 +326,25 @@ void _voxelize_host_old(float *interpolated, const float *coord, const float *we
 }
 
 
+namespace {
+// Own only per-call allocations. Context buffers and DLPack destinations are borrowed.
+struct FreeScratch {
+  void operator()(float *ptr) const noexcept {
+    // Cleanup during unwinding must not mask the original CUDA failure.
+    (void)cudaFree(ptr);
+  }
+};
+
+using ScratchBuffer = std::unique_ptr<float, FreeScratch>;
+
+float *allocate_scratch(ScratchBuffer &owner, size_t count) {
+  float *ptr = nullptr;
+  CUDA_CHECK(cudaMalloc(&ptr, count * sizeof(float)));
+  owner.reset(ptr);
+  return ptr;
+}
+} // namespace
+
 /**
  * @brief GPU entry point for single-frame Gaussian density voxelization.
  *
@@ -340,6 +360,7 @@ void voxelize_host(float *interpolated, const float *coord, const float *weight,
   const bool use_ctx = ctx && ctx->valid();
   cudaStream_t stream = use_ctx ? ctx->stream() : 0;
 
+  ScratchBuffer coords, weights, grid;
   float *coord_gpu;
   float *weight_gpu;
   float *tmp_voxel_gpu;
@@ -348,9 +369,9 @@ void voxelize_host(float *interpolated, const float *coord, const float *weight,
     weight_gpu = ctx->get_buffer_f(atom_nr, static_cast<size_t>(BufferSlot::WEIGHTS));
     tmp_voxel_gpu = ctx->get_buffer_f(gridpoint_nr, static_cast<size_t>(BufferSlot::OUTPUT_GRID));
   } else {
-    CUDA_CHECK(cudaMalloc(&coord_gpu, atom_nr * 3 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&weight_gpu, atom_nr * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&tmp_voxel_gpu, gridpoint_nr * sizeof(float)));
+    coord_gpu = allocate_scratch(coords, atom_nr * 3);
+    weight_gpu = allocate_scratch(weights, atom_nr);
+    tmp_voxel_gpu = allocate_scratch(grid, gridpoint_nr);
   }
 
   copy_h2d_async(ctx, coord_gpu, coord, atom_nr * 3 * sizeof(float), BufferSlot::COORDS, stream);
@@ -371,9 +392,9 @@ void voxelize_host(float *interpolated, const float *coord, const float *weight,
       ctx->synchronize();
   } else {
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaFree(coord_gpu));
-    CUDA_CHECK(cudaFree(weight_gpu));
-    CUDA_CHECK(cudaFree(tmp_voxel_gpu));
+    CUDA_CHECK(cudaFree(coords.release()));
+    CUDA_CHECK(cudaFree(weights.release()));
+    CUDA_CHECK(cudaFree(grid.release()));
   }
 }
 
@@ -400,7 +421,7 @@ void voxelize_host(float *interpolated, const float *coord, const float *weight,
 void trajectory_voxelization_host(float *voxelize_dynamics, const float *coord, const float *weight,
                                   const int *dims, const float spacing, const int frame_nr,
                                   const int atom_nr, const float cutoff, const float sigma,
-                                  const int type_agg, int channels) {
+                                  const int type_agg, int channels, int device_rows) {
   check_frame_count(frame_nr);
   const unsigned int gridpoint_nr = dims[0] * dims[1] * dims[2];
   const unsigned int grid_size = (gridpoint_nr + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -412,23 +433,26 @@ void trajectory_voxelization_host(float *voxelize_dynamics, const float *coord, 
   const bool use_ctx = ctx && ctx->valid();
   cudaStream_t stream = use_ctx ? ctx->stream() : 0;
 
+  ScratchBuffer coords, weights, grid, dynamics;
   float *coord_gpu;
   float *weight_gpu;
-  float *tmp_voxel_gpu;
+  float *tmp_voxel_gpu = nullptr;
   float *voxelize_dynamics_gpu;
 
   if (use_ctx) {
     coord_gpu = ctx->get_buffer_f(static_cast<size_t>(frame_nr) * atom_nr * 3,
                                   static_cast<size_t>(BufferSlot::COORDS));
     weight_gpu = ctx->get_buffer_f(weight_count, static_cast<size_t>(BufferSlot::WEIGHTS));
-    tmp_voxel_gpu = ctx->get_buffer_f(output_count, static_cast<size_t>(BufferSlot::TMP_GRID));
+    if (!device_rows)
+      tmp_voxel_gpu = ctx->get_buffer_f(output_count, static_cast<size_t>(BufferSlot::TMP_GRID));
     voxelize_dynamics_gpu = ctx->get_buffer_f(static_cast<size_t>(frame_nr) * gridpoint_nr,
                                               static_cast<size_t>(BufferSlot::TRAJ_DYNAMICS));
   } else {
-    CUDA_CHECK(cudaMalloc(&coord_gpu, frame_nr * atom_nr * 3 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&weight_gpu, weight_count * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&tmp_voxel_gpu, output_count * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&voxelize_dynamics_gpu, frame_nr * gridpoint_nr * sizeof(float)));
+    coord_gpu = allocate_scratch(coords, frame_nr * atom_nr * 3);
+    weight_gpu = allocate_scratch(weights, weight_count);
+    if (!device_rows)
+      tmp_voxel_gpu = allocate_scratch(grid, output_count);
+    voxelize_dynamics_gpu = allocate_scratch(dynamics, frame_nr * gridpoint_nr);
   }
 
   copy_h2d_async(ctx, coord_gpu, coord, frame_nr * atom_nr * 3 * sizeof(float), BufferSlot::COORDS,
@@ -436,10 +460,11 @@ void trajectory_voxelization_host(float *voxelize_dynamics, const float *coord, 
   copy_h2d_async(ctx, weight_gpu, weight, weight_count * sizeof(float), BufferSlot::WEIGHTS,
                  stream);
   int3 dims3 = make_int3(dims[0], dims[1], dims[2]);
-  // Reuse frame scratch in stream order. The reduced grids occupy disjoint
-  // slices so a single download completes the entire sample.
+  // Reuse frame scratch in stream order. Device output points to one row
+  // of the first channel in a contiguous [channels, rows, x, y, z] batch.
   for (int c = 0; c < channels; ++c) {
-    auto *output = tmp_voxel_gpu + static_cast<size_t>(c) * gridpoint_nr;
+    const size_t offset = static_cast<size_t>(c) * gridpoint_nr;
+    auto *output = device_rows ? voxelize_dynamics + offset * device_rows : tmp_voxel_gpu + offset;
     CUDA_CHECK(
         cudaMemsetAsync(voxelize_dynamics_gpu, 0, frame_nr * gridpoint_nr * sizeof(float), stream));
 
@@ -450,24 +475,26 @@ void trajectory_voxelization_host(float *voxelize_dynamics, const float *coord, 
                                       dims3, spacing, cutoff, sigma, atom_nr);
     CUDA_CHECK_KERNEL();
 
-    // Aggregate the frames and copy the result to the host
+    // Aggregate the frames into the selected destination.
     CUDA_CHECK(cudaMemsetAsync(output, 0, gridpoint_nr * sizeof(float), stream));
     gridwise_aggregation_global<<<grid_size, BLOCK_SIZE, 0, stream>>>(
         voxelize_dynamics_gpu, output, frame_nr, gridpoint_nr, type_agg);
     CUDA_CHECK_KERNEL();
   }
-  CUDA_CHECK(cudaMemcpyAsync(voxelize_dynamics, tmp_voxel_gpu, output_count * sizeof(float),
-                             cudaMemcpyDeviceToHost, stream));
+  if (!device_rows)
+    CUDA_CHECK(cudaMemcpyAsync(voxelize_dynamics, tmp_voxel_gpu, output_count * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
 
   if (use_ctx) {
-    if (!ctx->pending())
+    if (device_rows || !ctx->pending())
       ctx->synchronize();
   } else {
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaFree(coord_gpu));
-    CUDA_CHECK(cudaFree(weight_gpu));
-    CUDA_CHECK(cudaFree(tmp_voxel_gpu));
-    CUDA_CHECK(cudaFree(voxelize_dynamics_gpu));
+    CUDA_CHECK(cudaFree(coords.release()));
+    CUDA_CHECK(cudaFree(weights.release()));
+    if (!device_rows)
+      CUDA_CHECK(cudaFree(grid.release()));
+    CUDA_CHECK(cudaFree(dynamics.release()));
   }
 }
 
@@ -487,6 +514,7 @@ void voxelize_host_into(float *output, const float *coord, const float *weight, 
   const bool use_ctx = ctx && ctx->valid();
   cudaStream_t stream = use_ctx ? ctx->stream() : 0;
 
+  ScratchBuffer coords, weights;
   float *coord_gpu;
   float *weight_gpu;
 
@@ -494,8 +522,8 @@ void voxelize_host_into(float *output, const float *coord, const float *weight, 
     coord_gpu = ctx->get_buffer_f(atom_nr * 3, static_cast<size_t>(BufferSlot::COORDS));
     weight_gpu = ctx->get_buffer_f(atom_nr, static_cast<size_t>(BufferSlot::WEIGHTS));
   } else {
-    CUDA_CHECK(cudaMalloc(&coord_gpu, atom_nr * 3 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&weight_gpu, atom_nr * sizeof(float)));
+    coord_gpu = allocate_scratch(coords, atom_nr * 3);
+    weight_gpu = allocate_scratch(weights, atom_nr);
   }
 
   CUDA_CHECK(cudaMemcpyAsync(coord_gpu, coord, atom_nr * 3 * sizeof(float), cudaMemcpyHostToDevice,
@@ -514,8 +542,8 @@ void voxelize_host_into(float *output, const float *coord, const float *weight, 
     ctx->synchronize();
   } else {
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaFree(coord_gpu));
-    CUDA_CHECK(cudaFree(weight_gpu));
+    CUDA_CHECK(cudaFree(coords.release()));
+    CUDA_CHECK(cudaFree(weights.release()));
   }
 }
 
@@ -539,6 +567,7 @@ void trajectory_voxelization_host_into(float *output, const float *coord, const 
   const bool use_ctx = ctx && ctx->valid();
   cudaStream_t stream = use_ctx ? ctx->stream() : 0;
 
+  ScratchBuffer coords, weights, dynamics;
   float *coord_gpu;
   float *weight_gpu;
   float *voxelize_dynamics_gpu;
@@ -551,9 +580,9 @@ void trajectory_voxelization_host_into(float *output, const float *coord, const 
     voxelize_dynamics_gpu = ctx->get_buffer_f(static_cast<size_t>(frame_nr) * gridpoint_nr,
                                               static_cast<size_t>(BufferSlot::TRAJ_DYNAMICS));
   } else {
-    CUDA_CHECK(cudaMalloc(&coord_gpu, frame_nr * atom_nr * 3 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&weight_gpu, frame_nr * atom_nr * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&voxelize_dynamics_gpu, frame_nr * gridpoint_nr * sizeof(float)));
+    coord_gpu = allocate_scratch(coords, frame_nr * atom_nr * 3);
+    weight_gpu = allocate_scratch(weights, frame_nr * atom_nr);
+    voxelize_dynamics_gpu = allocate_scratch(dynamics, frame_nr * gridpoint_nr);
   }
 
   CUDA_CHECK(cudaMemcpyAsync(coord_gpu, coord, frame_nr * atom_nr * 3 * sizeof(float),
@@ -581,9 +610,9 @@ void trajectory_voxelization_host_into(float *output, const float *coord, const 
     ctx->synchronize();
   } else {
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaFree(coord_gpu));
-    CUDA_CHECK(cudaFree(weight_gpu));
-    CUDA_CHECK(cudaFree(voxelize_dynamics_gpu));
+    CUDA_CHECK(cudaFree(coords.release()));
+    CUDA_CHECK(cudaFree(weights.release()));
+    CUDA_CHECK(cudaFree(dynamics.release()));
   }
 }
 

@@ -20,7 +20,9 @@
 // a single consumer thread launches every kernel. A second consumer would need
 // its own context.
 
+#include <atomic>
 #include <climits>
+#include <exception>
 #include <cmath>
 #include <vector>
 #include <iostream>
@@ -103,6 +105,36 @@ py::array_t<float> reference_voxelize(FloatInput coords, FloatInput weights, Int
   return ret;
 }
 
+// A deferred command can be collected or dropped on another Python thread.
+// Never block while holding the GIL: the owner may need it to finish a call.
+// This is separate from DeviceContext::pending(), which also controls whether
+// a kernel must synchronize before returning.
+std::atomic_flag context_busy = ATOMIC_FLAG_INIT;
+
+class ExclusiveAccess {
+public:
+  explicit ExclusiveAccess(std::atomic_flag &flag = context_busy,
+                           const char *message = "Collect the previous CUDA result before dispatch")
+      : flag_(&flag) {
+    if (flag_->test_and_set(std::memory_order_acquire))
+      throw std::runtime_error(message);
+  }
+  ExclusiveAccess(const ExclusiveAccess &) = delete;
+  ExclusiveAccess &operator=(const ExclusiveAccess &) = delete;
+  ExclusiveAccess(ExclusiveAccess &&other) noexcept : flag_(std::exchange(other.flag_, nullptr)) {}
+  ~ExclusiveAccess() { release(); }
+
+  void release() noexcept {
+    if (flag_) {
+      flag_->clear(std::memory_order_release);
+      flag_ = nullptr;
+    }
+  }
+
+private:
+  std::atomic_flag *flag_;
+};
+
 // The context owns one reusable pinned output buffer; collection copies it into NumPy memory.
 class CommandExecution {
 public:
@@ -124,8 +156,9 @@ public:
 
   // Transfer the pending call so the moved-from destructor cannot drain it.
   CommandExecution(CommandExecution &&other) noexcept
-      : ctx_(std::exchange(other.ctx_, nullptr)), active_(std::exchange(other.active_, false)),
-        reduce_(other.reduce_), output_data_(std::exchange(other.output_data_, nullptr)),
+      : access_(std::move(other.access_)), ctx_(std::exchange(other.ctx_, nullptr)),
+        active_(std::exchange(other.active_, false)), reduce_(other.reduce_),
+        output_data_(std::exchange(other.output_data_, nullptr)),
         output_count_(other.output_count_), value_(std::move(other.value_)) {}
 
   ~CommandExecution() {
@@ -134,6 +167,7 @@ public:
   }
   float *data() { return output_data_; }
   py::object result() {
+    ExclusiveAccess collection(collecting_, "CUDA result is already being collected");
     if (active_) {
       {
         // Release the GIL across the wait, not just across the launch. Since the
@@ -162,10 +196,14 @@ public:
         value_ = std::move(output);
       }
     }
+    // Keep ownership through the NumPy copy, even after end_call clears pending.
+    access_.release();
     return value_;
   }
 
 private:
+  ExclusiveAccess access_;
+  std::atomic_flag collecting_ = ATOMIC_FLAG_INIT;
   DeviceContext *ctx_ = nullptr;
   bool active_ = false;
   bool reduce_;
@@ -430,13 +468,23 @@ CommandExecution do_frame_observation(FloatInput coord_arr, FloatInput weight_ar
 } // namespace
 
 
-void do_init_context() { init_global_device_context(); }
+void do_init_context() {
+  if (global_device_context_valid())
+    return;
+  ExclusiveAccess access;
+  init_global_device_context();
+}
 
-void do_finalize_context() { finalize_global_device_context(); }
+void do_finalize_context() {
+  ExclusiveAccess access(context_busy,
+                         "Collect the pending CUDA result before finalizing the context");
+  finalize_global_device_context();
+}
 
 bool do_context_valid() { return global_device_context_valid(); }
 
 size_t do_buffer_capacity(const std::string &name) {
+  ExclusiveAccess access;
   auto *ctx = get_global_device_context();
   if (!ctx || !ctx->valid())
     return 0;
@@ -456,6 +504,7 @@ size_t do_buffer_capacity(const std::string &name) {
 }
 
 size_t do_host_buffer_capacity(const std::string &name) {
+  ExclusiveAccess access;
   auto *ctx = get_global_device_context();
   if (!ctx || !ctx->valid())
     return 0;
@@ -478,6 +527,9 @@ class GridDestination {
 public:
   GridDestination(const py::object &out, const int *dims) {
     const int device = nearl_dlpack::current_device();
+    auto *active = get_global_device_context();
+    if (active && active->valid() && active->device() != device)
+      throw py::value_error("DeviceContext belongs to a different CUDA device");
     if (out.is_none()) {
       allocated_ = std::unique_ptr<nearl_dlpack::DeviceArray>(
           new nearl_dlpack::DeviceArray(std::vector<int64_t>{dims[0], dims[1], dims[2]}, device));
@@ -488,6 +540,16 @@ public:
     cudaStream_t stream = (ctx && ctx->valid()) ? ctx->stream() : nullptr;
     imported_ = nearl_dlpack::import_output(out, stream, dims, device);
     data_ = imported_.data();
+  }
+
+  ~GridDestination() noexcept {
+    // Successful device commands synchronize themselves. On a failed launch
+    // or copy, drain any earlier work before the output and lease are released.
+    if (std::uncaught_exceptions() > 0) {
+      auto *ctx = get_global_device_context();
+      py::gil_scoped_release release;
+      (void)cudaStreamSynchronize(ctx && ctx->valid() ? ctx->stream() : nullptr);
+    }
   }
 
   float *data() const { return data_; }
@@ -501,11 +563,34 @@ public:
   }
 
 private:
+  // Acquire before invoking any exporter callbacks, release after DLPack cleanup.
+  ExclusiveAccess access_;
   std::unique_ptr<nearl_dlpack::DeviceArray> allocated_;
   nearl_dlpack::ImportedTensor imported_;
   float *data_ = nullptr;
 };
 
+
+void density_channels_into(FloatInput xyz, FloatInput weights, IntInput grid, float spacing,
+                           float cutoff, float sigma, int agg, py::object out, int rows, int row) {
+  check_sigma(sigma);
+  check_aggregation(agg);
+  if (weights.ndim() != 2 || weights.shape(0) < 1 || weights.shape(0) > 8)
+    throw py::value_error("Expected one to eight flattened weight rows");
+  const int channels = weights.shape(0);
+  const int *dims =
+      check_grid(xyz.request(), weights.request(), grid.request(), true, spacing, cutoff, channels);
+  const int points = dims[0] * dims[1] * dims[2];
+  if (out.is_none() || row < 0 || row >= rows || rows > INT_MAX / channels / points)
+    throw py::value_error("Invalid CUDA output batch or row");
+  const int shape[] = {channels, rows, points};
+  GridDestination destination(out, shape);
+  const int frames = xyz.shape(0), atoms = xyz.shape(1);
+  const float *coords = xyz.data(), *columns = weights.data();
+  py::gil_scoped_release release;
+  trajectory_voxelization_host(destination.data() + row * points, coords, columns, dims, spacing,
+                               frames, atoms, cutoff, sigma, agg, channels, rows);
+}
 
 py::object do_voxelize_dlpack(FloatInput arr_coords, FloatInput arr_weights, IntInput grid_dims,
                               const float spacing, const float cutoff, const float sigma,
@@ -625,12 +710,15 @@ PYBIND11_MODULE(all_actions, m) {
               py::arg("dims"), py::arg("spacing"), py::arg("cutoff"), py::arg("type_obs"),
               py::arg("type_agg"), "Marching cubes algorithm to create a mesh from a 3D grid");
 
+  m.def("_density_channels_into", &density_channels_into);
   m.def("_density_channels", &density_channels);
   bind_action(m, "density_flow", &do_traj_voxelize, py::arg("traj"), py::arg("weights"),
               py::arg("grid_dims"), py::arg("spacing"), py::arg("cutoff"), py::arg("sigma"),
               py::arg("type_agg"), "Voxelize a trajectory");
   // Save the binding before Python callers can replace it.
   m.attr("_native_density_flow") = m.attr("density_flow");
+  m.attr("_native_frame_voxelize") = m.attr("frame_voxelize");
+  m.attr("_native_marching_observer") = m.attr("marching_observer");
 
   bind_action(m, "aggregate", &do_aggregation, py::arg("arr"), py::arg("type_agg"),
               "Aggregate the observable (nframes, ngridpoints) to a single frame (ngridpoints)");
@@ -671,4 +759,5 @@ PYBIND11_MODULE(all_actions, m) {
         py::arg("grid_dims"), py::arg("spacing"), py::arg("cutoff"), py::arg("sigma"),
         py::arg("type_agg"), py::kw_only(), py::arg("out") = py::none(),
         "Voxelize a trajectory into CUDA memory.");
+  m.attr("_native_density_flow_dlpack") = m.attr("density_flow_dlpack");
 }

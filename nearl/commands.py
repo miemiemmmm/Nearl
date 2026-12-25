@@ -256,6 +256,8 @@ def density_flow(traj, weights, grid_dims, spacing, cutoff, sigma, type_agg):
 
 
 _DENSITY_FLOW = density_flow
+_FRAME_VOXELIZE = frame_voxelize
+_MARCHING_OBSERVER = marching_observer
 
 
 def viewpoint_histogram_xyzr(
@@ -477,3 +479,6 @@ def discretize_coord(coords, weights, grid_dims, spacing):
                 coord_transform[i][0], coord_transform[i][1], coord_transform[i][2]
             ] += weights[i]
     return grid_orig
+
+
+_DENSITY_FLOW_DLPACK = density_flow_dlpack

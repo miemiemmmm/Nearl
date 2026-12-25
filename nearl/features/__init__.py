@@ -263,6 +263,7 @@ _BUILTIN_QUERIES = {
 }
 _BUILTIN_RUNS = {cls: cls.run for cls in _BUILTIN_QUERIES}
 _BUILTIN_MEASURE = Feature._measure
+_BUILTIN_GRID_RUN = Feature.run
 _BUILTIN_DUMP = Feature.dump
 
 _BUILTIN_CACHE_PROPERTIES = cache_properties
@@ -271,6 +272,8 @@ _BUILTIN_CACHES = {
     for cls in tuple(globals().values())
     if isinstance(cls, type) and issubclass(cls, Feature)
 }
+
+_BUILTIN_PREPARED_QUERIES = {cls: cls.query for cls in _BUILTIN_CACHES}
 
 
 def _can_share_topology(channels):
