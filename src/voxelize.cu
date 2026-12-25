@@ -139,16 +139,23 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
       local_sum += gaussian_map_device(sqrt(dist_sq), 0.0f, sigma);
   }
 
-  // Store partial sum to shared memory
+  // Preserve the binary reduction tree. Finish in the first warp so the
+  // final five steps need no block-wide synchronization.
   smem[tid] = local_sum;
   __syncthreads();
-
-  for (int stride = num_threads / 2; stride > 0; stride >>= 1) {
-    if (tid < stride) {
+  for (int stride = num_threads / 2; stride > 32; stride >>= 1) {
+    if (tid < stride)
       smem[tid] += smem[tid + stride];
-    }
     __syncthreads();
   }
+  if (tid < 32) {
+    float sum = smem[tid] + smem[tid + 32];
+    for (int delta = 16; delta; delta >>= 1)
+      sum += __shfl_down_sync(0xffffffff, sum, delta);
+    if (tid == 0)
+      smem[0] = sum;
+  }
+  __syncthreads();
   const float total_sum = smem[0];
   if (total_sum == 0)
     return;
@@ -188,6 +195,19 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
   }
 }
 
+
+static void launch_frame_interp(const float *coords, const float *weights, float *output, int3 dims,
+                                float spacing, float cutoff, float sigma, int atoms, int frames,
+                                cudaStream_t stream) {
+  const dim3 blocks(atoms, frames);
+  // Radius <= two steps gives at most 5^3 candidates. Starting with
+  // 64 threads pairs offsets 64 apart just as the 256-thread tree does
+  // after its initial additions of zero.
+  static_assert(BLOCK_SIZE == 256);
+  const int threads = cutoff <= 2 * spacing ? 64 : BLOCK_SIZE;
+  frame_interp_global<<<blocks, threads, threads * sizeof(float), stream>>>(
+      coords, weights, output, dims, spacing, cutoff, sigma, atoms);
+}
 
 /**
  * @brief CPU reference implementation of single-frame Gaussian voxelization.
@@ -380,8 +400,8 @@ void voxelize_host(float *interpolated, const float *coord, const float *weight,
   CUDA_CHECK(cudaMemsetAsync(tmp_voxel_gpu, 0.0f, gridpoint_nr * sizeof(float), stream));
 
   if (atom_nr > 0) {
-    frame_interp_global<<<atom_nr, BLOCK_SIZE, BLOCK_SIZE * sizeof(float), stream>>>(
-        coord_gpu, weight_gpu, tmp_voxel_gpu, dims3, spacing, cutoff, sigma, atom_nr);
+    launch_frame_interp(coord_gpu, weight_gpu, tmp_voxel_gpu, dims3, spacing, cutoff, sigma,
+                        atom_nr, 1, stream);
     CUDA_CHECK_KERNEL();
   }
   CUDA_CHECK(cudaMemcpyAsync(interpolated, tmp_voxel_gpu, gridpoint_nr * sizeof(float),
@@ -470,9 +490,8 @@ void trajectory_voxelization_host(float *voxelize_dynamics, const float *coord, 
 
     // Process every frame in one launch; blockIdx.y selects the frame.
     if (atom_nr > 0)
-      frame_interp_global<<<dim3(atom_nr, frame_nr, 1), BLOCK_SIZE, BLOCK_SIZE * sizeof(float),
-                            stream>>>(coord_gpu, weight_gpu + c * stride, voxelize_dynamics_gpu,
-                                      dims3, spacing, cutoff, sigma, atom_nr);
+      launch_frame_interp(coord_gpu, weight_gpu + c * stride, voxelize_dynamics_gpu, dims3, spacing,
+                          cutoff, sigma, atom_nr, frame_nr, stream);
     CUDA_CHECK_KERNEL();
 
     // Aggregate the frames into the selected destination.
@@ -534,8 +553,8 @@ void voxelize_host_into(float *output, const float *coord, const float *weight, 
   CUDA_CHECK(cudaMemsetAsync(output, 0.0f, gridpoint_nr * sizeof(float), stream));
 
   if (atom_nr > 0)
-    frame_interp_global<<<atom_nr, BLOCK_SIZE, BLOCK_SIZE * sizeof(float), stream>>>(
-        coord_gpu, weight_gpu, output, dims3, spacing, cutoff, sigma, atom_nr);
+    launch_frame_interp(coord_gpu, weight_gpu, output, dims3, spacing, cutoff, sigma, atom_nr, 1,
+                        stream);
   CUDA_CHECK_KERNEL();
 
   if (use_ctx) {
@@ -597,9 +616,8 @@ void trajectory_voxelization_host_into(float *output, const float *coord, const 
   // here instead would issue frame_nr tiny grids that neither fill the device
   // nor amortise the launch cost.
   if (atom_nr > 0 && frame_nr > 0)
-    frame_interp_global<<<dim3(atom_nr, frame_nr, 1), BLOCK_SIZE, BLOCK_SIZE * sizeof(float),
-                          stream>>>(coord_gpu, weight_gpu, voxelize_dynamics_gpu, dims3, spacing,
-                                    cutoff, sigma, atom_nr);
+    launch_frame_interp(coord_gpu, weight_gpu, voxelize_dynamics_gpu, dims3, spacing, cutoff, sigma,
+                        atom_nr, frame_nr, stream);
   CUDA_CHECK_KERNEL();
 
   gridwise_aggregation_global<<<grid_size, BLOCK_SIZE, 0, stream>>>(
