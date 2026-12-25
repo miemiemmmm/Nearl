@@ -1,8 +1,8 @@
 """Plan contiguous native operations once per producer, preserving channel order."""
 
-import os
 from itertools import groupby
 
+from ._defaults import enabled
 from ._shared import can_batch_density, density_batch
 from .features import DensityFlow
 from .profiling import nvtx_range
@@ -16,7 +16,7 @@ class ExecutionPlan:
     def __init__(self, features):
         self.features = features
         self.ranges = []
-        if os.getenv("NEARL_BATCH_DENSITY") != "1":
+        if not enabled("NEARL_BATCH_DENSITY"):
             return
 
         # Exact types only. Never regroup across an intervening operation.

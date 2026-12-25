@@ -272,10 +272,16 @@ def test_a_trajectory_that_rejects_attributes_still_labels_correctly(traj):
     assert not hasattr(fixed, chemtools._LABEL_CACHE_ATTR)
 
 
-def test_native_labels_follow_topology_and_coordinates(monkeypatch, two_frames):
+@pytest.mark.parametrize("setting", [None, "auto", "1"])
+def test_native_labels_follow_topology_and_coordinates(
+    monkeypatch, two_frames, setting
+):
     from nearl.features import Feature
 
-    monkeypatch.setenv("NEARL_NATIVE_CHEM", "1")
+    if setting is None:
+        monkeypatch.delenv("NEARL_NATIVE_CHEM", raising=False)
+    else:
+        monkeypatch.setenv("NEARL_NATIVE_CHEM", setting)
     chem_actions = pytest.importorskip("nearl.chem_actions")
 
     top = two_frames.top
@@ -435,3 +441,24 @@ assert evaluate("0") == evaluate("1")
         ],
         check=True,
     )
+
+
+@pytest.mark.parametrize("reason", ["disabled", "version", "stale", "no_spec"])
+def test_automatic_chemistry_fallback(monkeypatch, traj, reason):
+    from nearl.features import Feature
+
+    bridge = pytest.importorskip("nearl.chem_actions")
+    monkeypatch.delenv("NEARL_NATIVE_CHEM", raising=False)
+    if reason == "disabled":
+        monkeypatch.setenv("NEARL_NATIVE_CHEM", "0")
+    elif reason == "version":
+        monkeypatch.setattr(bridge, "version", "incompatible")
+    elif reason == "no_spec":
+        monkeypatch.setattr(bridge, "__spec__", None)
+    else:
+        monkeypatch.delattr(bridge, "labels")
+    monkeypatch.setattr(bridge, "columns", lambda top: pytest.fail("native call"))
+    with Feature._cache_scope():
+        f = Feature()
+        f.cache(traj)
+        np.testing.assert_array_equal(f.resids, [a.resid for a in traj.top.atoms])
