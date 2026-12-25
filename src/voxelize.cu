@@ -41,6 +41,14 @@ __global__ void coordi_interp_global(const float *coord, float *interpolated, in
 }
 
 
+// A visited box has positive extents. Compute both quotients independently
+// and recover the remainders without a third, dependent division.
+__device__ __forceinline__ int3 box_offset(unsigned int index, unsigned int ny, unsigned int nz) {
+  const unsigned int plane = index / (ny * nz);
+  const unsigned int row = index / nz;
+  return make_int3(plane, row - plane * ny, index - row * nz);
+}
+
 /**
  * @brief Per-frame Gaussian density voxelization using one CUDA block per atom.
  *
@@ -115,9 +123,10 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
   const int norm_box_nr = (n_nx > 0 && n_ny > 0 && n_nz > 0) ? n_nx * n_ny * n_nz : 0;
 
   for (int bid = tid; bid < norm_box_nr; bid += num_threads) {
-    x = nlo_x + bid / (n_ny * n_nz);
-    y = nlo_y + (bid / n_nz) % n_ny;
-    z = nlo_z + bid % n_nz;
+    const int3 offset = box_offset(bid, n_ny, n_nz);
+    x = nlo_x + offset.x;
+    y = nlo_y + offset.y;
+    z = nlo_z + offset.z;
 
     grid_x = x * spacing;
     grid_y = y * spacing;
@@ -159,9 +168,10 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
   const int scatter_box_nr = (s_nx > 0 && s_ny > 0 && s_nz > 0) ? s_nx * s_ny * s_nz : 0;
 
   for (int bid = tid; bid < scatter_box_nr; bid += num_threads) {
-    x = slo_x + bid / (s_ny * s_nz);
-    y = slo_y + (bid / s_nz) % s_ny;
-    z = slo_z + bid % s_nz;
+    const int3 offset = box_offset(bid, s_ny, s_nz);
+    x = slo_x + offset.x;
+    y = slo_y + offset.y;
+    z = slo_z + offset.z;
 
     grid_x = x * spacing;
     grid_y = y * spacing;

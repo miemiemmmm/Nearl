@@ -350,3 +350,15 @@ def test_invalid_inputs_fail_before_dispatch(suffix):
         call = getattr(a, name + suffix)
         with pytest.raises(ValueError):
             call(np.ones((2, 3, 3)), np.ones((3, 2)), [4] * 3, 1, 2, 1, 1)
+
+
+@requires_extension
+@pytest.mark.parametrize("dims", [[1, 7, 11], [13, 1, 17], [11, 5, 1], [41, 37, 43]])
+def test_clipped_box_strides(dims):
+    """Cover unit strides and non-power-of-two extents over multiple block iterations."""
+    spacing, cutoff, sigma = 0.1875, 3.0, 1.0
+    edge = (np.array(dims) - 1) * spacing
+    coords = np.array([[-0.25, 0.5, 0.125], edge + 0.25, edge / 2], np.float32)
+    weights = np.array([1.0, -0.75, 2.0], np.float32)
+    args = coords, weights, dims, spacing, cutoff, sigma
+    assert rel_diff(oracle(*args), voxelize(*args)) < RTOL
