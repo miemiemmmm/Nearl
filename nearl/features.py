@@ -242,6 +242,7 @@ class Feature:
         # Persistent HDF5 file handle, opened lazily on first dump() and closed
         # via close(). Reusing a single handle avoids repeated open/close overhead.
         self._hdf = None
+        self._dataset = None
 
         self.PARAMSPACE = {
             "dims": self.dims,
@@ -640,42 +641,68 @@ class Feature:
                     result.dtype
                 )  # Replace NaN with 0
             if self.outshape is not None:
-                # Output shape is explicitly set (Usually heterogeneous data like coordinates)
-                utils.append_hdf_data(
-                    self._hdf_handle(),
-                    self.outkey,
-                    np.array([result], dtype=np.float32),
-                    dtype=np.float32,
-                    maxshape=self.outshape,
+                self._append_result(
+                    result,
+                    self.outshape,
                     chunks=True,
                     compression="gzip",
                     compression_opts=self.hdf_compress_level,
                 )
             elif len(self.dims) == 3:
-                # For homogeneous features, set the chunks to match their actual shape
-                if self.hdf_compress_level == 0:
-                    utils.append_hdf_data(
-                        self._hdf_handle(),
-                        self.outkey,
-                        np.array([result], dtype=np.float32),
-                        dtype=np.float32,
-                        maxshape=(None, *self.dims),
-                        chunks=(1, *self.dims),
-                    )
-                else:
-                    utils.append_hdf_data(
-                        self._hdf_handle(),
-                        self.outkey,
-                        np.array([result], dtype=np.float32),
-                        dtype=np.float32,
-                        maxshape=(None, *self.dims),
-                        chunks=(1, *self.dims),
-                        **self.hdf_dump_opts,
-                    )
+                opts = self.hdf_dump_opts if self.hdf_compress_level else {}
+                self._append_result(
+                    result, (None, *self.dims), chunks=(1, *self.dims), **opts
+                )
         else:
             logger.warning(
                 f"{self.classname}: The outfile and/or outkey are not set, the result is not dumped into file. "
             )
+
+    @annotate("append_hdf_data", category="dump")
+    def _append_result(self, result, maxshape, **opts):
+        handle = self._hdf_handle()
+        data = np.array([result], dtype=np.float32)
+        # Re-resolve nested paths (a parent may be aliased) and variable rows.
+        if (
+            self.outshape is not None
+            or not isinstance(self.outkey, str)
+            or "/" in self.outkey.lstrip("/")
+            or handle is not self._hdf
+            or h5py.version.version_tuple[:2] < (3, 8)
+        ):
+            self._dataset = None
+            utils._append_dataset(
+                handle, self.outkey, data, np.float32, maxshape, None, **opts
+            )
+            return
+        dataset = self._dataset
+        # A link deleted through a root alias can leave dataset.name unchanged.
+        # Compare object identity without constructing another Dataset wrapper.
+        if dataset:
+            try:
+                current = h5py.h5o.open(handle.id, self.outkey.encode("utf-8"))
+            except KeyError:
+                dataset = None
+            else:
+                try:
+                    if current != dataset.id:
+                        dataset = None
+                finally:
+                    current.close()
+        else:
+            dataset = None
+        # Grid rows overwrite whole chunks. Keep metadata open without
+        # retaining an HDF5 raw chunk cache per channel (0 selects defaults).
+        opts["rdcc_nbytes"] = 1
+        self._dataset = utils._append_dataset(
+            handle,
+            self.outkey,
+            data,
+            np.float32,
+            maxshape,
+            dataset,
+            **opts,
+        )
 
     def _hdf_handle(self):
         """
@@ -691,6 +718,7 @@ class Feature:
         """
         Close the persistent HDF5 file handle (if any) held by this feature.
         """
+        self._dataset = None
         if self._hdf is not None:
             self._hdf.close()
             self._hdf = None
