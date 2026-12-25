@@ -86,10 +86,11 @@ template <bool Large> struct BoxIndex {
  * its weight, which is why sum(grid) == sum(weights) holds for interior atoms
  * and not for edge ones. Clip the two boxes separately to preserve that.
  */
-template <bool Large>
-__global__ void frame_interp_global(const float *coords_frame, const float *weights_frame,
+template <bool Large, bool Shared = false>
+__global__ void frame_interp_global(const float *coords_frame, float *weights_frame,
                                     float *interpolated_frame, int3 dims, const float spacing,
-                                    const float cutoff, const float sigma, const int atom_nr) {
+                                    const float cutoff, const float sigma, const int atom_nr,
+                                    int normalize_count) {
   // Each block is responsible for one atom
   const int atom_idx = blockIdx.x;
   const int frame_idx = blockIdx.y;
@@ -106,12 +107,22 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
       coord[2] == DEFAULT_COORD_PLACEHOLDER) {
     return;
   }
-  if (weight == 0.0f)
-    return;
-
   extern __shared__ float smem[];
   const int tid = threadIdx.x;
   const int num_threads = blockDim.x;
+
+  // The first shared launch scales the remaining columns on the device.
+  // Subsequent launches receive normalize_count == 0 and only scatter.
+  const size_t stride = static_cast<size_t>(atom_nr) * gridDim.y;
+  const size_t index = (tid + 1) * stride + frame_idx * atom_nr + atom_idx;
+  const bool has_column = Shared && tid + 1 < normalize_count;
+  if (weight == 0.0f) {
+    // All threads have the same weight. Later channels may still need this atom.
+    if (!Shared || normalize_count == 0)
+      return;
+    if (!__syncthreads_or(has_column && weights_frame[index] != 0.0f))
+      return;
+  }
 
   // Index range of the atom's cutoff ball along each axis, before clipping.
   // A grid point at integer index i sits at i * spacing, so the ball spans
@@ -123,62 +134,79 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
                           static_cast<int>(floorf((coord[1] + cutoff) / spacing)),
                           static_cast<int>(floorf((coord[2] + cutoff) / spacing))};
 
-  float local_sum = 0.0f;
   int x, y, z;
   float grid_x, grid_y, grid_z, dist_sq;
 
-  // The buffered lattice and C-contiguous output share axis order (x, y, z).
-  const int nlo_x = max(ball_lo[0], -buff_dim);
-  const int nhi_x = min(ball_hi[0], buff_dims[0] - buff_dim - 1);
-  const int nlo_y = max(ball_lo[1], -buff_dim);
-  const int nhi_y = min(ball_hi[1], buff_dims[1] - buff_dim - 1);
-  const int nlo_z = max(ball_lo[2], -buff_dim);
-  const int nhi_z = min(ball_hi[2], buff_dims[2] - buff_dim - 1);
+  float inv_sum = weight;
+  if (!Shared || normalize_count > 0) {
+    float local_sum = 0.0f;
+    // The buffered lattice and C-contiguous output share axis order (x, y, z).
+    const int nlo_x = max(ball_lo[0], -buff_dim);
+    const int nhi_x = min(ball_hi[0], buff_dims[0] - buff_dim - 1);
+    const int nlo_y = max(ball_lo[1], -buff_dim);
+    const int nhi_y = min(ball_hi[1], buff_dims[1] - buff_dim - 1);
+    const int nlo_z = max(ball_lo[2], -buff_dim);
+    const int nhi_z = min(ball_hi[2], buff_dims[2] - buff_dim - 1);
 
-  const int n_nx = nhi_x - nlo_x + 1;
-  const int n_ny = nhi_y - nlo_y + 1;
-  const int n_nz = nhi_z - nlo_z + 1;
-  const int norm_box_nr = (n_nx > 0 && n_ny > 0 && n_nz > 0) ? n_nx * n_ny * n_nz : 0;
+    const int n_nx = nhi_x - nlo_x + 1;
+    const int n_ny = nhi_y - nlo_y + 1;
+    const int n_nz = nhi_z - nlo_z + 1;
+    const int norm_box_nr = (n_nx > 0 && n_ny > 0 && n_nz > 0) ? n_nx * n_ny * n_nz : 0;
 
-  const BoxIndex<Large> norm_idx(n_ny, n_nz, norm_box_nr);
-  for (int bid = tid; bid < norm_box_nr; bid += num_threads) {
-    const int3 offset = norm_idx.offset(bid);
-    x = nlo_x + offset.x;
-    y = nlo_y + offset.y;
-    z = nlo_z + offset.z;
+    const BoxIndex<Large> norm_idx(n_ny, n_nz, norm_box_nr);
+    for (int bid = tid; bid < norm_box_nr; bid += num_threads) {
+      const int3 offset = norm_idx.offset(bid);
+      x = nlo_x + offset.x;
+      y = nlo_y + offset.y;
+      z = nlo_z + offset.z;
 
-    grid_x = x * spacing;
-    grid_y = y * spacing;
-    grid_z = z * spacing;
+      grid_x = x * spacing;
+      grid_y = y * spacing;
+      grid_z = z * spacing;
 
-    dist_sq = (coord[0] - grid_x) * (coord[0] - grid_x) +
-              (coord[1] - grid_y) * (coord[1] - grid_y) + (coord[2] - grid_z) * (coord[2] - grid_z);
-    if (dist_sq < cutoff_sq)
-      local_sum += gaussian_map_device(sqrt(dist_sq), 0.0f, sigma);
-  }
+      dist_sq = (coord[0] - grid_x) * (coord[0] - grid_x) +
+                (coord[1] - grid_y) * (coord[1] - grid_y) +
+                (coord[2] - grid_z) * (coord[2] - grid_z);
+      if (dist_sq < cutoff_sq) {
+        const float value = gaussian_map_device(sqrt(dist_sq), 0.0f, sigma);
+        // Keep the shared sum rounded like the large-box single-channel
+        // reduction even when fast math would contract the final multiply.
+        if constexpr (Shared)
+          local_sum = __fadd_rn(local_sum, value);
+        else
+          local_sum += value;
+      }
+    }
 
-  // Preserve the binary reduction tree. Finish in the first warp so the
-  // final five steps need no block-wide synchronization.
-  smem[tid] = local_sum;
-  __syncthreads();
-  for (int stride = num_threads / 2; stride > 32; stride >>= 1) {
-    if (tid < stride)
-      smem[tid] += smem[tid + stride];
+    // Preserve the binary reduction tree. Finish in the first warp so the
+    // final five steps need no block-wide synchronization.
+    smem[tid] = local_sum;
     __syncthreads();
+    for (int stride = num_threads / 2; stride > 32; stride >>= 1) {
+      if (tid < stride)
+        smem[tid] += smem[tid + stride];
+      __syncthreads();
+    }
+    if (tid < 32) {
+      float sum = smem[tid] + smem[tid + 32];
+      for (int delta = 16; delta; delta >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, delta);
+      if (tid == 0)
+        smem[0] = sum;
+    }
+    __syncthreads();
+    const float total_sum = smem[0];
+    // Each lane owns one later channel for this atom. Only the private
+    // device copy is modified. Subsequent scatters run in the same stream.
+    if (has_column) {
+      float &next = weights_frame[index];
+      if (next != 0.0f)
+        next = total_sum == 0.0f ? 0.0f : next / total_sum;
+    }
+    if (total_sum == 0.0f || weight == 0.0f)
+      return;
+    inv_sum = weight / total_sum;
   }
-  if (tid < 32) {
-    float sum = smem[tid] + smem[tid + 32];
-    for (int delta = 16; delta; delta >>= 1)
-      sum += __shfl_down_sync(0xffffffff, sum, delta);
-    if (tid == 0)
-      smem[0] = sum;
-  }
-  __syncthreads();
-  const float total_sum = smem[0];
-  if (total_sum == 0)
-    return;
-
-  const float inv_sum = weight / total_sum;
 
   // Scatter pass, over the output grid only: the ball clipped to [0, dims).
   const int slo_x = max(ball_lo[0], 0);
@@ -215,9 +243,9 @@ __global__ void frame_interp_global(const float *coords_frame, const float *weig
 }
 
 
-static void launch_frame_interp(const float *coords, const float *weights, float *output, int3 dims,
+static void launch_frame_interp(const float *coords, float *weights, float *output, int3 dims,
                                 float spacing, float cutoff, float sigma, int atoms, int frames,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, int normalize_count = 1) {
   const dim3 blocks(atoms, frames);
   // Radius <= two steps gives at most 5^3 candidates. Starting with
   // 64 threads pairs offsets 64 apart just as the 256-thread tree does
@@ -225,12 +253,16 @@ static void launch_frame_interp(const float *coords, const float *weights, float
   static_assert(BLOCK_SIZE == 256);
   const int threads = cutoff <= 2 * spacing ? 64 : BLOCK_SIZE;
   // Amortize reciprocal setup only for boxes spanning several block iterations.
-  if (cutoff >= 6 * spacing)
+  const bool large = cutoff >= 6 * spacing;
+  if (large && normalize_count != 1)
+    frame_interp_global<true, true><<<blocks, threads, threads * sizeof(float), stream>>>(
+        coords, weights, output, dims, spacing, cutoff, sigma, atoms, normalize_count);
+  else if (large)
     frame_interp_global<true><<<blocks, threads, threads * sizeof(float), stream>>>(
-        coords, weights, output, dims, spacing, cutoff, sigma, atoms);
+        coords, weights, output, dims, spacing, cutoff, sigma, atoms, normalize_count);
   else
     frame_interp_global<false><<<blocks, threads, threads * sizeof(float), stream>>>(
-        coords, weights, output, dims, spacing, cutoff, sigma, atoms);
+        coords, weights, output, dims, spacing, cutoff, sigma, atoms, 1);
 }
 
 /**
@@ -512,10 +544,14 @@ void trajectory_voxelization_host(float *voxelize_dynamics, const float *coord, 
     CUDA_CHECK(
         cudaMemsetAsync(voxelize_dynamics_gpu, 0, frame_nr * gridpoint_nr * sizeof(float), stream));
 
-    // Process every frame in one launch; blockIdx.y selects the frame.
-    if (atom_nr > 0)
+    if (atom_nr > 0) {
+      // Share the buffered Gaussian sum, but keep a single frame scratch grid.
+      // Each later channel needs a distinct thread in the first block.
+      const bool share = channels >= 4 && channels <= BLOCK_SIZE;
+      const int normalize_count = share ? (c == 0 ? channels : 0) : 1;
       launch_frame_interp(coord_gpu, weight_gpu + c * stride, voxelize_dynamics_gpu, dims3, spacing,
-                          cutoff, sigma, atom_nr, frame_nr, stream);
+                          cutoff, sigma, atom_nr, frame_nr, stream, normalize_count);
+    }
     CUDA_CHECK_KERNEL();
 
     // Aggregate the frames into the selected destination.

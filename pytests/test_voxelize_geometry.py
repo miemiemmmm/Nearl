@@ -463,8 +463,55 @@ def test_large_density_channels_against_oracle(channels):
     weights = np.arange(channels * 6, dtype=np.float32).reshape(channels, 6) - 5
     weights[::2, 0] = 0
     weights[1] = 0
+    weights[:-1, 3] = 0
     args = ((17, 18, 19), 0.375, 3.0, 1.0)
     actual = cuda._density_channels(xyz, weights, *args, 1)
     for result, column in zip(actual, weights):
         grids = [oracle(c, w, *args) for c, w in zip(xyz, column.reshape(2, 3))]
         assert rel_diff(np.mean(grids, axis=0), result) < RTOL
+
+
+@requires_extension
+@pytest.mark.parametrize("aggregation", [1, 3])
+@pytest.mark.parametrize("cutoff", [2.999, 3.0, 3.001])
+def test_shared_normalization_preserves_input_and_zero_channels(aggregation, cutoff):
+    from nearl import all_actions as cuda
+
+    xyz = np.array(
+        [
+            [[0, 0, 0], [1, 2, 1], [50, 0, 0]],
+            [[0, 1, 1], [2, 2, 2], [1, 1, 1]],
+            [[1, 2, 0], [PLACEHOLDER] * 3, [0, 3, 0]],
+        ],
+        np.float32,
+    )
+    weights = np.array(
+        [
+            [0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [1, 0, 3, 0, 0, 0, 2, 1, 0],
+            [2, -1, 0, 3, 0, 1, -3, 0, 0],
+            [0, 0, 0, 0, 0, -2, 1, 0, 0],
+        ],
+        dtype=np.float32,
+    )
+    args = ((11, 12, 13), 0.5, cutoff, 1.0)
+    reduce = np.mean if aggregation == 1 else np.median
+    for columns in (weights, -weights[:3], -weights, weights * 2):
+        original = columns.copy()
+        actual = cuda._density_channels(xyz, columns, *args, aggregation)
+        np.testing.assert_array_equal(columns, original)
+        for result, column in zip(actual, original):
+            grids = [oracle(c, w, *args) for c, w in zip(xyz, column.reshape(3, 3))]
+            assert rel_diff(reduce(grids, axis=0), result) < RTOL
+
+
+@requires_extension
+def test_shared_normalization_zero_total_inside_grid():
+    from nearl import all_actions as cuda
+
+    # Every sample lies far enough from this atom for the Gaussian to underflow.
+    xyz = np.array([[[1.25, 1.25, 1.25]]], np.float32)
+    weights = np.array([[0], [1], [-2], [3]], np.float32)
+    args = ((7, 8, 9), 0.5, 3.0, 0.001)
+    actual = cuda._density_channels(xyz, weights, *args, 1)
+    np.testing.assert_array_equal(actual, 0)
