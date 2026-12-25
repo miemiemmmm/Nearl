@@ -9,13 +9,8 @@ import time
 import numpy as np
 
 from . import config, constants, features, log, utils
-from ._shared import (
-    QueryTeam,
-    can_batch_density,
-    density_batch,
-    query_threads,
-    window_rows,
-)
+from ._execution import ExecutionPlan, execute
+from ._shared import QueryTeam, query_threads, window_rows
 from .pipeline import (
     _ERROR,
     _SENTINEL,
@@ -23,6 +18,7 @@ from .pipeline import (
     PipelineCancelled,
     PrefetchBuffer,
 )
+from .plugins import FeatureSpec
 from .profiling import annotate, nvtx_range
 
 __all__ = [
@@ -30,10 +26,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
-
-
-class _SharedSample(list):
-    """Only materialized rows from the native query may skip feature.run."""
 
 
 def _cache_features(channels, trajectory, tid):
@@ -464,16 +456,16 @@ class Featurizer:
 
         Parameters
         ----------
-        feature : :class:`nearl.features.Feature`
+        feature : :class:`nearl.features.Feature` or :class:`nearl.plugins.FeatureSpec`
 
         """
-        feature.hook(self)  # Hook the featurizer to the feature
+        if isinstance(feature, FeatureSpec):
+            feature = feature.build()
+        feature.hook(self)
+        if any(other.outkey == feature.outkey for other in self.FEATURESPACE):
+            raise ValueError("The output keys for the features should be unique.")
         self.FEATURESPACE.append(feature)
         self.FEATURENUMBER = len(self.FEATURESPACE)
-        output_keys = [i.outkey for i in self.FEATURESPACE]
-        if len(set(output_keys)) != len(output_keys):
-            print(np.unique(output_keys, return_counts=True))
-            raise ValueError("The output keys for the features should be unique.")
 
     def register_features(self, features):
         """
@@ -490,8 +482,13 @@ class Featurizer:
         elif isinstance(features, dict):
             for _, feature in features.items():
                 if config.verbose() or config.debug():
+                    cls = (
+                        feature.resolve()
+                        if isinstance(feature, FeatureSpec)
+                        else type(feature)
+                    )
                     log(
-                        f"{self.classname}: Registering the feature named: {_} from {feature.classname} class"
+                        f"{self.classname}: Registering the feature named: {_} from {cls.__name__} class"
                     )
                 self.register_feature(feature)
 
@@ -751,19 +748,7 @@ class Featurizer:
                     break
                 if item[0] is _ERROR:
                     raise item[1]
-                # Shared rows and multi-producer samples arrive as bundles.
-                # Preserve lazy one-feature tasks for the custom query path.
-                if isinstance(item, _SharedSample):
-                    with nvtx_range("density.batch", category="compute"):
-                        grids = density_batch(item)
-                    if grids is not None:
-                        for (feature, _), grid in zip(item, grids):
-                            writer.submit(feature, grid)
-                        continue
-                for feature, queried in item if isinstance(item, list) else (item,):
-                    with nvtx_range("feature.run", category="compute"):
-                        result = feature.run(*queried)
-                    writer.submit(feature, result)
+                execute(item, writer.submit)
         finally:
             # Cancel first: a producer parked in put() on a full buffer would
             # hang the join below.
@@ -880,9 +865,9 @@ class Featurizer:
           single end-of-stream sentinel is enqueued) once every task has been
           produced.
         """
-        batch = os.getenv("NEARL_BATCH_DENSITY") == "1"
         team = QueryTeam(lanes)
         try:
+            plan = ExecutionPlan(self.FEATURESPACE)
             for tid in range(self.TRAJECTORYNUMBER):
                 # Attach the trajectory and compute its frame slices
                 with nvtx_range("trajectory.load", category="io"):
@@ -920,15 +905,9 @@ class Featurizer:
                             self.FOCALPOINTS[bid],
                             team=team,
                         ):
-                            if batch and isinstance(row, list):
-                                sample = _SharedSample(zip(self.FEATURESPACE, row))
-                                if can_batch_density(sample):
-                                    buffer.put(sample)
-                                    task_count += len(row)
-                                    continue
-                            for feat, queried in zip(self.FEATURESPACE, row):
-                                buffer.put((feat, queried))
-                                task_count += 1
+                            for task in plan.tasks(row):
+                                buffer.put(task)
+                            task_count += self.FEATURENUMBER
                     else:
                         # No focal points: focal-point-independent features
                         for fidx in range(self.FEATURENUMBER):
@@ -981,9 +960,9 @@ class Featurizer:
         traj_indices : np.ndarray
           The indices of the trajectories this worker should process.
         """
-        batch = os.getenv("NEARL_BATCH_DENSITY") == "1"
         team = QueryTeam(lanes)
         try:
+            plan = ExecutionPlan(self.FEATURESPACE)
             for tid in traj_indices:
                 tid = int(tid)
                 # Attach the trajectory and compute its frame slices
@@ -1024,14 +1003,8 @@ class Featurizer:
                             team=team,
                         ):
                             # Keep samples atomic across producers.
-                            kind = (
-                                _SharedSample
-                                if batch and isinstance(row, list)
-                                else list
-                            )
-                            bundle = kind(zip(self.FEATURESPACE, row))
-                            buffer.put(bundle)
-                            task_count += len(bundle)
+                            buffer.put(list(plan.tasks(row)))
+                            task_count += self.FEATURENUMBER
                     else:
                         # No focal points: focal-point-independent features
                         bundle = []

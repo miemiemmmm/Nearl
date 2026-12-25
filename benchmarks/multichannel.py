@@ -1,4 +1,4 @@
-"""Measure eight fixed-focus DensityFlow channels with identical host and CUDA inputs.
+"""Measure fixed-focus feature channels with identical host and CUDA inputs.
 
 Run from the checkout with PYTHONPATH=. and the local extensions built.
 The default host probe includes a cold cache pass, a second warm cache pass,
@@ -42,7 +42,7 @@ import numpy as np
 import pytraj as pt
 
 from nearl import host_actions
-from nearl.features import DensityFlow, Feature
+from nearl.features import DensityFlow, Feature, MarchingObservers
 from nearl.featurizer import Featurizer
 from nearl.io import TrajectoryLoader
 from nearl.profiling import annotate
@@ -154,6 +154,15 @@ def measure(args, outfile):
         DensityFlow(weight_type=w, agg="mean", outkey=w, hdf_compress_level=0)
         for w in PROPERTIES[: args.channels]
     ]
+    if getattr(args, "mixed", False):
+        key = features[-1].outkey
+        features[-1] = MarchingObservers(
+            weight_type=key,
+            obs="cumulative_weight",
+            agg="mean",
+            outkey=key,
+            hdf_compress_level=0,
+        )
     engine.register_features(features)
     if args.pipeline:
         engine.register_focus(centers, "absolute")
@@ -220,6 +229,11 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--pipeline", action="store_true")
     parser.add_argument(
+        "--mixed",
+        action="store_true",
+        help="Replace the last density channel with a cumulative-weight observer (use 8 channels for batching)",
+    )
+    parser.add_argument(
         "--float64",
         action="store_true",
         help="use contiguous float64 coordinates as in pytraj",
@@ -228,6 +242,8 @@ def main():
     args = parser.parse_args()
     if min(args.dims, args.repeats, args.sites if args.sites is not None else 1) < 1:
         parser.error("dimensions, repeats and sites must be positive")
+    if args.mixed and args.channels < 2:
+        parser.error("--mixed requires at least two channels")
     if args.output and (args.output.exists() or args.output.is_symlink()):
         parser.error(f"Choose a fresh output path. Refusing to overwrite {args.output}")
     if os.getenv("NEARL_SHARED_QUERY") == "1":
