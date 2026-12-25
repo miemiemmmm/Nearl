@@ -255,6 +255,9 @@ def density_flow(traj, weights, grid_dims, spacing, cutoff, sigma, type_agg):
     return ret_arr.reshape(grid_dims)
 
 
+_DENSITY_FLOW = density_flow
+
+
 def viewpoint_histogram_xyzr(
     xyzr_arr, viewpoint, bin_nr, write_ply=False, return_mesh=False
 ):

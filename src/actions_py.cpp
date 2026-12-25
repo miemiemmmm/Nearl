@@ -50,7 +50,8 @@ using IntInput = py::array_t<int, py::array::c_style | py::array::forcecast>;
 // Validate before indexing a shape, allocating output or releasing the GIL.
 // DynamicFeature passes flattened weights, while direct callers may use (F, N).
 const int *check_grid(const py::buffer_info &coords, const py::buffer_info &weights,
-                      const py::buffer_info &grid, bool trajectory, float spacing, float cutoff) {
+                      const py::buffer_info &grid, bool trajectory, float spacing, float cutoff,
+                      int channels = 0) {
   if (grid.ndim != 1 || grid.size != 3)
     throw py::value_error("grid_dims must have shape (3,)");
   const auto *dims = static_cast<const int *>(grid.ptr);
@@ -77,7 +78,10 @@ const int *check_grid(const py::buffer_info &coords, const py::buffer_info &weig
   const bool flat = weights.ndim == 1 && weights.size == frames * atoms;
   const bool matrix =
       trajectory && weights.ndim == 2 && weights.shape[0] == frames && weights.shape[1] == atoms;
-  if (!flat && !matrix)
+  if (channels) {
+    if (weights.ndim != 2 || weights.shape[1] != frames * atoms)
+      throw py::value_error("Expected one weight per channel, frame and atom");
+  } else if (!flat && !matrix)
     throw py::value_error("Expected one weight per atom per frame");
   return dims;
 }
@@ -345,6 +349,30 @@ CommandExecution do_traj_voxelize(FloatInput arr_traj, FloatInput arr_weights, I
 }
 
 
+// A single pending call owns every staging slot until all channels finish.
+py::array_t<float> density_channels(FloatInput xyz, FloatInput weights, IntInput grid,
+                                    float spacing, float cutoff, float sigma, int agg) {
+  check_sigma(sigma);
+  check_aggregation(agg);
+  if (weights.ndim() != 2 || weights.shape(0) < 1 || weights.shape(0) > 8)
+    throw py::value_error("Expected one to eight flattened weight rows");
+  const int channels = weights.shape(0);
+  const int *dims =
+      check_grid(xyz.request(), weights.request(), grid.request(), true, spacing, cutoff, channels);
+  const int points = dims[0] * dims[1] * dims[2];
+  const int frames = xyz.shape(0), atoms = xyz.shape(1);
+  const float *coords = xyz.data(), *columns = weights.data();
+  CommandExecution call(static_cast<size_t>(channels) * points);
+  {
+    py::gil_scoped_release release;
+    trajectory_voxelization_host(call.data(), coords, columns, dims, spacing, frames, atoms, cutoff,
+                                 sigma, agg, channels);
+  }
+  auto out = call.result().cast<py::array_t<float>>();
+  out.resize({channels, points});
+  return out;
+}
+
 CommandExecution do_aggregation(FloatInput arr, const int type_agg) {
   check_aggregation(type_agg);
   py::buffer_info buf_arr = arr.request();
@@ -597,9 +625,12 @@ PYBIND11_MODULE(all_actions, m) {
               py::arg("dims"), py::arg("spacing"), py::arg("cutoff"), py::arg("type_obs"),
               py::arg("type_agg"), "Marching cubes algorithm to create a mesh from a 3D grid");
 
+  m.def("_density_channels", &density_channels);
   bind_action(m, "density_flow", &do_traj_voxelize, py::arg("traj"), py::arg("weights"),
               py::arg("grid_dims"), py::arg("spacing"), py::arg("cutoff"), py::arg("sigma"),
               py::arg("type_agg"), "Voxelize a trajectory");
+  // Save the binding before Python callers can replace it.
+  m.attr("_native_density_flow") = m.attr("density_flow");
 
   bind_action(m, "aggregate", &do_aggregation, py::arg("arr"), py::arg("type_agg"),
               "Aggregate the observable (nframes, ngridpoints) to a single frame (ngridpoints)");

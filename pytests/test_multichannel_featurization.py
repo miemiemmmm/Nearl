@@ -505,3 +505,125 @@ def test_partial_producer_startup_joins_started_threads(monkeypatch, suffix):
     with pytest.raises(RuntimeError, match="thread limit reached"):
         engine.run()
     assert started and not any(thread.is_alive() for thread in started)
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_density_batch_dispatch_and_fallback(monkeypatch, tmp_path, threads):
+    cuda = pytest.importorskip("nearl.all_actions")
+    monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
+    monkeypatch.setenv("NEARL_BATCH_DENSITY", "1")
+    calls = []
+    native = cuda._density_channels
+
+    def track(coords, weights, *args):
+        calls.append(len(weights))
+        return native(coords, weights, *args)
+
+    monkeypatch.setattr(cuda, "_density_channels", track)
+    for mixed in (False, True):
+        group = dict(list(_channels().items())[:3])
+        group["second"] = DensityFlow(weight_type="atomic_number", outkey="second")
+        if mixed:
+            group["carbon"].sigma = 1.5
+        output = tmp_path / f"{mixed}.h5"
+        _pipeline(group, str(output), ("a",), threads).run()
+        with h5py.File(output) as data:
+            for name, f in group.items():
+                expected = [
+                    f.run(*_reference("element" if name == "second" else name, *sample))
+                    for sample in _samples(("a",))
+                ]
+                np.testing.assert_allclose(
+                    data[name][:], expected, atol=2e-6, rtol=1e-5
+                )
+        assert calls == ([] if mixed else [4] * len(list(_samples(("a",)))))
+        calls.clear()
+
+
+def test_density_fallback_respects_native_hook_and_single_task_capacity(monkeypatch):
+    from types import SimpleNamespace
+
+    from nearl import commands
+    from nearl.pipeline import PrefetchBuffer
+
+    monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
+    monkeypatch.setenv("NEARL_BATCH_DENSITY", "1")
+    calls = []
+
+    def spy(*args):
+        calls.append(True)
+        return np.zeros((8, 8, 8), np.float32)
+
+    monkeypatch.setattr(commands, "all_actions", SimpleNamespace(density_flow=spy))
+    monkeypatch.setattr(DensityFlow, "dump", lambda *args: None)
+    group = dict(list(_channels().items())[:3])
+    group["second"] = DensityFlow(weight_type="atomic_number")
+    _pipeline(group, systems=("a",)).run()
+    assert len(calls) == 4 * len(list(_samples(("a",))))
+    queued = []
+    put = PrefetchBuffer.put
+
+    def track(self, item):
+        queued.append(item)
+        return put(self, item)
+
+    monkeypatch.setattr(PrefetchBuffer, "put", track)
+    _pipeline(_channels(), systems=("a",))._produce_tasks(PrefetchBuffer(capacity=100))
+    assert queued and not any(isinstance(item, list) for item in queued)
+
+
+def test_density_hook_before_commands_import():
+    """Simulate an application instrumenting the CUDA binding during startup."""
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import types
+import numpy as np
+import nearl
+
+try:
+    from nearl import all_actions as cuda
+except ImportError:
+    cuda = types.ModuleType('nearl.all_actions')
+    nearl.all_actions = cuda
+    cuda._native_density_flow = cuda.density_flow = lambda *a: None
+    cuda._density_channels = lambda *a: None
+
+assert 'nearl.commands' not in sys.modules
+original = cuda.density_flow
+cuda.density_flow = lambda *a: None
+from nearl._shared import can_batch_density
+from nearl.features import DensityFlow
+coords = np.ones((1, 1, 3), dtype=np.float32)
+bundle = [(DensityFlow(dims=8, spacing=1., sigma=1., cutoff=2.),
+           (coords, np.ones(1, dtype=np.float32))) for _ in range(4)]
+assert not can_batch_density(bundle)
+cuda.density_flow = original
+assert can_batch_density(bundle)
+del cuda._native_density_flow
+assert not can_batch_density(bundle)
+""",
+        ],
+        check=True,
+    )
+
+
+def test_density_fallback_for_slotted_backend(monkeypatch):
+    from nearl import commands
+    from nearl._shared import can_batch_density
+
+    class Backend:
+        __slots__ = ()
+
+        def density_flow(self, *args):
+            return np.zeros((8, 8, 8), dtype=np.float32)
+
+    monkeypatch.setattr(commands, "all_actions", Backend())
+    coords = np.ones((1, 1, 3), dtype=np.float32)
+    assert not can_batch_density([(DensityFlow(), (coords, np.ones(1)))] * 4)

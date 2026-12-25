@@ -362,3 +362,45 @@ def test_clipped_box_strides(dims):
     weights = np.array([1.0, -0.75, 2.0], np.float32)
     args = coords, weights, dims, spacing, cutoff, sigma
     assert rel_diff(oracle(*args), voxelize(*args)) < RTOL
+
+
+@requires_extension
+@pytest.mark.parametrize("atoms", [0, 3])
+def test_density_channels_match_oracle_and_own_results(atoms):
+    from nearl import all_actions as cuda
+
+    dims = (5, 6, 8)
+    xyz = np.array(
+        [
+            [[0, 0, 0], [1, 2, 3], [PLACEHOLDER] * 3],
+            [[-0.2, 0, 0], [1, 1, 1], [1.5, 2, 3]],
+        ],
+        np.float32,
+    )[:, :atoms]
+    weights = np.arange(3 * 2 * atoms, dtype=np.float32).reshape(3, 2 * atoms) - 5
+    args = (dims, 0.75, 2.3, 1.0, 1)
+    result = cuda._density_channels(xyz, weights, *args)
+    cuda._density_channels(xyz, weights * 2, *args)
+    for channel, values in enumerate(weights):
+        grids = [
+            oracle(c, w, *args[:-1]) for c, w in zip(xyz, values.reshape(2, atoms))
+        ]
+        assert rel_diff(np.mean(grids, axis=0), result[channel]) < RTOL
+    for bad in [weights[:0], weights.ravel(), np.zeros((2, 2 * atoms + 1))]:
+        with pytest.raises(ValueError):
+            cuda._density_channels(xyz, bad, *args)
+
+
+@requires_extension
+def test_eight_density_channels_do_not_share_median_scratch():
+    from nearl import all_actions as cuda
+
+    xyz = np.random.default_rng(42).uniform(0, 3, (5, 6, 3)).astype(np.float32)
+    weights = np.arange(240, dtype=np.float32).reshape(8, 30) - 125
+    args = ((4, 5, 6), 0.75, 2.3, 1.0, 3)
+    result = cuda._density_channels(xyz, weights, *args)
+    for channel, values in enumerate(weights):
+        grids = [oracle(c, w, *args[:-1]) for c, w in zip(xyz, values.reshape(5, 6))]
+        assert rel_diff(np.median(grids, axis=0), result[channel]) < RTOL
+    with pytest.raises(ValueError):
+        cuda._density_channels(xyz, np.zeros((9, 30)), *args)

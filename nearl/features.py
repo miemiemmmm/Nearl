@@ -1929,6 +1929,7 @@ _BUILTIN_QUERIES = {
     cls: cls.query for cls in (DynamicFeature, DensityFlow, MarchingObservers)
 }
 _BUILTIN_RUNS = {cls: cls.run for cls in _BUILTIN_QUERIES}
+_BUILTIN_MEASURE = Feature._measure
 
 
 ###############################################################################

@@ -40,6 +40,22 @@ callbacks and CUDA dispatch stay on their original threads. More workers can
 help host-bound workloads. Measure end-to-end time as well as query time,
 especially for small windows or GPU-bound grids.
 
+Density channel batching (experimental)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set both ``NEARL_SHARED_QUERY=1`` and ``NEARL_BATCH_DENSITY=1`` to try
+this path in ``Featurizer.run()``. Rebuild the CUDA extension first. Four to
+eight built-in DensityFlow channels must share the same coordinates, grid,
+cutoff, sigma and aggregation. Mixed samples and custom implementations
+use per-feature dispatch. Packed weights and outputs together are limited
+to 32 MiB per batch, excluding scratch, queue and allocator overhead.
+
+The consumer uploads coordinates once, runs the existing kernels in stream
+order and collects the sample in one transfer. The writer still receives
+one grid per channel. This can save time on small grids with many channels.
+Benchmark your workload before enabling it, especially on large grids. A single-producer prefetch slot holds a whole
+eligible sample when this option is enabled.
+
 .. automodule:: nearl.featurizer
    :members:
    :undoc-members:

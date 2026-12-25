@@ -7,6 +7,7 @@ The default is one. Budget producer_threads * NEARL_QUERY_THREADS cores.
 import logging
 import os
 from contextlib import closing
+from types import ModuleType
 
 import numpy as np
 
@@ -187,3 +188,60 @@ def window_rows(features, top, frames, centers, *, consumers=None, team=None):
     else:
         for focus in centers:
             yield _reference(features, top, frames, focus)
+
+
+def can_batch_density(bundle):
+    """Only queue a complete density sample when it can run as one command."""
+    from .features import _BUILTIN_MEASURE, DensityFlow
+
+    if not isinstance(commands.all_actions, ModuleType):
+        return False
+    bindings = vars(commands.all_actions)
+
+    if (
+        not 4 <= len(bundle) <= 8
+        or commands.density_flow is not commands._DENSITY_FLOW
+        or bindings.get("_native_density_flow") is None
+        or bindings.get("density_flow") is not bindings["_native_density_flow"]
+        or "_density_channels" not in bindings
+    ):
+        return False
+    if any(type(f) is not DensityFlow for f, _ in bundle):
+        return False
+    first, (coords, _) = bundle[0]
+    for f, (points, _) in bundle:
+        if (
+            coords is not points
+            or getattr(f.run, "__func__", None) is not _BUILTIN_RUNS[DensityFlow]
+            or getattr(f._measure, "__func__", None) is not _BUILTIN_MEASURE
+            or f.sigma != first.sigma
+            or f.agg != first.agg
+            or f.spacing != first.spacing
+            or f.cutoff != first.cutoff
+            or not np.array_equal(f.dims, first.dims)
+        ):
+            return False
+    # Bound packed weights and outputs. The context retains its largest
+    # allocations, and the writer queue may still own previous output grids.
+    return len(bundle) * (coords.size // 3 + int(np.prod(first.dims))) * 4 <= (32 << 20)
+
+
+def density_batch(bundle):
+    """Check hooks again on the consumer before skipping feature.run."""
+    if not can_batch_density(bundle):
+        return None
+    first, (coords, _) = bundle[0]
+    weights = np.stack([pair[1] for _, pair in bundle])
+    grids = first._measure(
+        commands.all_actions._density_channels,
+        coords,
+        weights,
+        first.dims,
+        float(first.spacing),
+        float(first.cutoff),
+        float(first.sigma),
+        int(first.agg),
+    )
+    if np.isnan(grids).any():
+        logging.getLogger(__name__).warning("Found NaN in density batch")
+    return grids.reshape(len(bundle), *first.dims)
