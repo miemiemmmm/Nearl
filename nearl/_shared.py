@@ -1,12 +1,56 @@
-"""Experimental fixed-focus query batching for built-in dynamic channels."""
+"""Experimental fixed-focus query batching for built-in dynamic channels.
 
+With NEARL_SHARED_QUERY=1, set NEARL_QUERY_THREADS=1..8 per producer.
+The default is one. Budget producer_threads * NEARL_QUERY_THREADS cores.
+"""
+
+import logging
 import os
+from contextlib import closing
 
 import numpy as np
 
 from . import commands
 from .features import _BUILTIN_QUERIES, _BUILTIN_RUNS
 from .profiling import nvtx_range
+
+
+def query_threads(producers=1):
+    """Bound each producer's team by its share of the available CPUs."""
+    value = os.getenv("NEARL_QUERY_THREADS", "1")
+    if value not in ("1", "2", "3", "4", "5", "6", "7", "8"):
+        raise ValueError("NEARL_QUERY_THREADS must be an integer from 1 to 8")
+    if value == "1":
+        return 1
+    try:
+        available = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        available = os.cpu_count() or 1
+    return min(int(value), max(1, available // max(1, producers)))
+
+
+class QueryTeam:
+    """Lazy native team owned by a single CPU producer."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.workers = None
+
+    def get(self, tasks):
+        count = min(self.limit, tasks)
+        if count <= 1:
+            return None
+        if self.workers is None:
+            self.workers = commands.host_actions._QueryWorkers(count)
+            if self.workers.size < count:
+                logging.getLogger(__name__).warning(
+                    "Started %d of %d query threads", self.workers.size, count
+                )
+        return self.workers
+
+    def close(self):
+        if self.workers is not None:
+            self.workers.close()
 
 
 def _groups(features, top):
@@ -43,8 +87,14 @@ def _groups(features, top):
     return groups
 
 
-def query_window(features, top, frames, centers, *, consumers=None):
+def query_window(features, top, frames, centers, *, consumers=None, team=None):
     """Yield one row per focus in registration order. Preserve lazy fallback."""
+    if team is None:
+        with closing(QueryTeam(query_threads())) as local:
+            yield from query_window(
+                features, top, frames, centers, consumers=consumers, team=local
+            )
+        return
     groups = _groups(features, top) if len(features) > 1 else {}
     if not any(len(group) > 1 for group in groups.values()):
         for focus in centers:
@@ -75,18 +125,22 @@ def query_window(features, top, frames, centers, *, consumers=None):
         )
         prepared.append((group, boxes, columns))
 
-    # Limit additional queued payload to roughly 32 MiB, or one large sample.
+    # Target 32 MiB or one large sample. Allow two index slots per
+    # selected atom for vector growth, plus any private coordinate copies.
     size = sum(
-        (3 + len(g))
+        (
+            (3 + len(g) + 3 * sum(i in private for i in g)) * 4
+            + 2 * np.dtype(np.intp).itemsize
+        )
         * min(top.n_atoms, features[g[0]].MAX_ALLOWED_ATOMS)
         * len(frames)
-        * 4
         for g in groups.values()
     )
     step = max(1, min(16, (32 << 20) // max(1, size)))
+    workers = team.get(len(frames) * min(len(centers), step))
     for start in range(0, len(centers), step):
         rows = _batch(
-            features, frames, prepared, start, min(step, len(centers) - start)
+            features, frames, prepared, start, min(step, len(centers) - start), workers
         )
         for row in rows:
             for i in private:
@@ -95,7 +149,7 @@ def query_window(features, top, frames, centers, *, consumers=None):
             yield row
 
 
-def _batch(features, frames, prepared, start, step):
+def _batch(features, frames, prepared, start, step, workers):
     rows = [[None] * len(features) for _ in range(step)]
     for group, boxes, columns in prepared:
         f = features[group[0]]
@@ -109,6 +163,7 @@ def _batch(features, frames, prepared, start, step):
                 columns,
                 f.MAX_ALLOWED_ATOMS,
                 f.DEFAULT_COORD,
+                workers,
             )
         for row, (coords, weights, counts) in zip(rows, batch):
             for i, w in zip(group, weights):
@@ -124,9 +179,11 @@ def _reference(features, top, frames, focus):
         yield pair
 
 
-def window_rows(features, top, frames, centers, *, consumers=None):
+def window_rows(features, top, frames, centers, *, consumers=None, team=None):
     if os.getenv("NEARL_SHARED_QUERY") == "1":
-        yield from query_window(features, top, frames, centers, consumers=consumers)
+        yield from query_window(
+            features, top, frames, centers, consumers=consumers, team=team
+        )
     else:
         for focus in centers:
             yield _reference(features, top, frames, focus)
