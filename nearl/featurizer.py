@@ -25,6 +25,18 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
+def _cache_features(channels, trajectory, tid):
+    # A custom cache may edit the topology between channel calls.
+    with features.Feature._cache_scope(enabled=features._can_share_topology(channels)):
+        for feat in channels:
+            if config.verbose():
+                log(
+                    f"Featurizer: Caching the weights of feature {feat.classname} for the trajectory {tid + 1}"
+                )
+            with nvtx_range("feature.cache", category="cache"):
+                feat.cache(trajectory)
+
+
 class _ProducerWorker:
     """
     Per-thread state for a CPU producer thread.
@@ -762,8 +774,7 @@ class Featurizer:
         ``selected``, ...) onto the feature, so each producer thread needs its
         own instances. A shallow copy shares the immutable configuration
         (dims, spacing, cutoff, ...) while giving each thread its own mutable
-        slots, which are always reassigned, never mutated in place. The
-        class-level ``_topology_cache`` stays shared, read-mostly.
+        slots, which are always reassigned, never mutated in place.
         """
         clones = []
         for feat in self.FEATURESPACE:
@@ -877,13 +888,7 @@ class Featurizer:
                         )
 
                 # Cache the per-atom weights once per trajectory
-                for feat in self.FEATURESPACE:
-                    if config.verbose():
-                        log(
-                            f"{self.classname}: Caching the weights of feature {feat.classname} for the trajectory {tid + 1}"
-                        )
-                    with nvtx_range("feature.cache", category="cache"):
-                        feat.cache(self.traj)
+                _cache_features(self.FEATURESPACE, self.traj, tid)
 
                 task_count = 0
                 # Enqueue the tasks for each frame slice
@@ -972,13 +977,7 @@ class Featurizer:
                         )
 
                 # Cache the per-atom weights once per trajectory
-                for feat in worker.features:
-                    if config.verbose():
-                        log(
-                            f"{self.classname}: Caching the weights of feature {feat.classname} for the trajectory {tid + 1}"
-                        )
-                    with nvtx_range("feature.cache", category="cache"):
-                        feat.cache(worker.traj)
+                _cache_features(worker.features, worker.traj, tid)
 
                 task_count = 0
                 # Enqueue the tasks for each frame slice

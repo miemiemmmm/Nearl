@@ -263,3 +263,241 @@ def test_partial_charge_preserves_signed_topology_values():
     np.testing.assert_array_equal(
         cached(trajectory, "partial_charge"), charges.astype(np.float32), strict=True
     )
+
+
+def test_dynamic_weights_reuse_topology(monkeypatch):
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow, Feature
+    from nearl.featurizer import _cache_features
+
+    class CountingTop:
+        reads = 0
+        n_atoms = 3
+
+        @property
+        def atoms(self):
+            self.reads += 1
+            return [
+                SimpleNamespace(atomic_number=z, resid=r)
+                for z, r in [(8, 0), (6, 0), (1, 1)]
+            ]
+
+    monkeypatch.setattr(Feature, "_topology_cache", {})
+    traj = SimpleNamespace(top=CountingTop())
+
+    names = (
+        "mass",
+        "radius",
+        "hydrophobicity",
+        "atomic_number",
+        "residue_id",
+        "heavy_atom",
+    )
+    channels = [DensityFlow(weight_type=name) for name in names]
+    _cache_features(channels, traj, 0)
+    for name, feature in zip(names, channels):
+        independent = SimpleNamespace(top=CountingTop())
+        np.testing.assert_array_equal(
+            feature.cached_array, cached(independent, name), strict=True
+        )
+    assert traj.top.reads == 1
+
+
+def test_recycled_topology_id_cannot_restore_wrong_elements(monkeypatch):
+    from types import SimpleNamespace
+
+    from nearl import features
+
+    monkeypatch.setattr(features.Feature, "_topology_cache", {})
+    monkeypatch.setattr(features, "id", lambda top: 42, raising=False)
+    feature = features.DensityFlow(weight_type="atomic_number")
+    for number in [1, 8]:
+        top = SimpleNamespace(
+            n_atoms=1, atoms=[SimpleNamespace(atomic_number=number, resid=number)]
+        )
+        feature.cache(SimpleNamespace(top=top))
+        np.testing.assert_array_equal(feature.resids, [number])
+        np.testing.assert_array_equal(feature.cached_array, [number])
+
+
+@pytest.mark.parametrize("number", [-1, 2, 200])
+def test_missing_radius_still_raises_key_error(number):
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow
+
+    top = SimpleNamespace(
+        n_atoms=1, atoms=[SimpleNamespace(atomic_number=number, resid=0)]
+    )
+    with pytest.raises(KeyError) as err:
+        DensityFlow(weight_type="radius").cache(SimpleNamespace(top=top))
+    assert err.value.args == (number,)
+
+
+@pytest.mark.parametrize("name", sorted(SUPPORTED_FEATURES.keys() - {"partial_charge"}))
+def test_dynamic_weights_match_direct_properties(traj, name):
+    from nearl.features import DensityFlow
+
+    kwargs = {"element_type": 6} if name == "atom_type" else {}
+    feature = DensityFlow(weight_type=name, **kwargs)
+    feature.cache(traj)
+    np.testing.assert_array_equal(
+        feature.cached_array, cached(traj, name, **kwargs), strict=True
+    )
+
+
+def test_direct_dynamic_cache_observes_in_place_edits():
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow
+
+    atom = SimpleNamespace(atomic_number=1, resid=0)
+    traj = SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom]))
+    feat = DensityFlow(weight_type="atomic_number")
+    feat.cache(traj)
+    atom.atomic_number = 8
+    atom.resid = 3
+    feat.cache(traj)
+    np.testing.assert_array_equal(feat.cached_array, [8])
+    np.testing.assert_array_equal(feat.resids, [3])
+
+
+def test_custom_cache_can_edit_topology_between_channels():
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow
+    from nearl.featurizer import _cache_features
+
+    class Edit:
+        def cache(self, traj):
+            traj.top.atoms[0].atomic_number = 8
+
+    atom = SimpleNamespace(atomic_number=1, resid=0)
+    traj = SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom]))
+    before = DensityFlow(weight_type="atomic_number")
+    after = DensityFlow(weight_type="atomic_number")
+    _cache_features([before, Edit(), after], traj, 0)
+    np.testing.assert_array_equal(before.cached_array, [1])
+    np.testing.assert_array_equal(after.cached_array, [8])
+
+
+def test_failure_releases_scoped_columns(monkeypatch):
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow, Feature
+    from nearl.featurizer import _cache_features
+
+    monkeypatch.setattr(Feature, "_topology_cache", {})
+    atom = SimpleNamespace(atomic_number=2, resid=0)
+    traj = SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom]))
+    with pytest.raises(KeyError):
+        _cache_features([DensityFlow(weight_type="radius")], traj, 0)
+    assert not Feature._topology_cache
+
+
+def test_dynamic_cache_honors_property_hook(monkeypatch, traj):
+    from nearl import features
+
+    calls = []
+
+    def replacement(trajectory, property_type, **kwargs):
+        calls.append((trajectory is traj, property_type, kwargs))
+        return np.full(trajectory.top.n_atoms, 7.5, dtype=np.float32)
+
+    monkeypatch.setattr(features, "cache_properties", replacement)
+    feat = features.DensityFlow(weight_type="atom_type", element_type=6)
+    feat.cache(traj)
+    assert calls == [(True, SUPPORTED_FEATURES["atom_type"], {"element_type": 6})]
+    np.testing.assert_array_equal(feat.cached_array, np.full(N_ATOMS, 7.5))
+
+
+def test_external_charge_edit_is_visible_to_next_feature():
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow, PartialCharge
+    from nearl.featurizer import _cache_features
+
+    atom = SimpleNamespace(atomic_number=1, resid=0)
+    trajectory = SimpleNamespace(
+        n_atoms=1, top=SimpleNamespace(n_atoms=1, atoms=[atom])
+    )
+
+    def external(traj):
+        traj.top.atoms[0].atomic_number = 8
+        return np.array([-0.5], dtype=np.float32)
+
+    charge = PartialCharge(charge_type="external", charge_parm=external)
+    after = DensityFlow(weight_type="atomic_number")
+    _cache_features([charge, after], trajectory, 0)
+    np.testing.assert_array_equal(charge.cached_array, [-0.5])
+    np.testing.assert_array_equal(after.cached_array, [8])
+
+
+def test_class_cache_override_before_featurizer_import():
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+from types import SimpleNamespace
+from nearl.features import DensityFlow, Mass
+import numpy as np
+
+def edit(self, trajectory):
+    trajectory.top.atoms[0].atomic_number = 8
+
+Mass.cache = edit
+from nearl.featurizer import _cache_features
+
+atom = SimpleNamespace(atomic_number=1, resid=0)
+traj = SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom]))
+before = DensityFlow(weight_type="atomic_number")
+after = DensityFlow(weight_type="atomic_number")
+_cache_features([before, Mass(), after], traj, 0)
+np.testing.assert_array_equal(before.cached_array, [1])
+np.testing.assert_array_equal(after.cached_array, [8])
+""",
+        ],
+        check=True,
+    )
+
+
+def test_dynamic_weights_follow_base_cache_edit(monkeypatch):
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow, Feature
+
+    original = Feature.cache
+
+    def edit(self, trajectory):
+        original(self, trajectory)
+        trajectory.top.atoms[0].atomic_number = 8
+
+    monkeypatch.setattr(Feature, "cache", edit)
+    feat = DensityFlow(weight_type="atomic_number")
+    atom = SimpleNamespace(atomic_number=1, resid=0)
+    feat.cache(SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom])))
+    np.testing.assert_array_equal(feat.cached_array, [8])
+
+
+def test_dynamic_weights_follow_cooperative_cache_edit():
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow, Feature
+
+    class EditTopology(Feature):
+        def cache(self, trajectory):
+            super().cache(trajectory)
+            trajectory.top.atoms[0].atomic_number = 8
+
+    class EditedFlow(DensityFlow, EditTopology):
+        pass
+
+    atom = SimpleNamespace(atomic_number=1, resid=0)
+    feat = EditedFlow(weight_type="atomic_number")
+    feat.cache(SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom])))
+    np.testing.assert_array_equal(feat.cached_array, [8])

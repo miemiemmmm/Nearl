@@ -3,6 +3,8 @@ import os
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
+from threading import get_ident
 from typing import ClassVar
 
 import h5py
@@ -164,10 +166,24 @@ class Feature:
     # - outshape: The shape of the output array
     # - force_recache: The boolean flag to force recache the weights
 
-    # Class-level cache of topology-derived atom properties (resids, atomic_numbers).
-    # These depend only on the topology, not on the per-feature selection, so they
-    # can be computed once per trajectory and shared across all features.
+    # Only active producers own entries. Direct cache() calls must observe
+    # same-size edits to custom topologies, even when object identity is stable.
     _topology_cache: ClassVar[dict] = {}
+
+    @staticmethod
+    @contextmanager
+    def _cache_scope(enabled=True):
+        """Share columns within one synchronous producer pass per thread."""
+        key = get_ident()
+        previous = Feature._topology_cache.pop(key, None)
+        if enabled:
+            Feature._topology_cache[key] = {}
+        try:
+            yield
+        finally:
+            Feature._topology_cache.pop(key, None)
+            if previous is not None:
+                Feature._topology_cache[key] = previous
 
     # Accumulated GPU busy time (dispatch-to-collection window), shared across all features.
     gpu_busy_seconds = 0.0
@@ -426,13 +442,19 @@ class Feature:
         # per-feature selection. Compute them once per topology and share the
         # result across all features to avoid re-iterating trajectory.top.atoms.
         top = trajectory.top
-        top_key = id(top)
-        cached = Feature._topology_cache.get(top_key)
-        if cached is None or cached[0] != top.n_atoms:
-            atoms = [i for i in top.atoms]
+        scope = Feature._topology_cache.get(get_ident())
+        cached = scope.get("columns") if scope is not None else None
+        if (
+            self.force_recache
+            or cached is None
+            or cached[0] is not top
+            or len(cached[1]) != top.n_atoms
+        ):
+            atoms = list(top.atoms)
             resids = np.array([i.resid for i in atoms], dtype=int)
             atomic_numbers = np.array([i.atomic_number for i in atoms], dtype=int)
-            Feature._topology_cache[top_key] = (top.n_atoms, resids, atomic_numbers)
+            if scope is not None:
+                scope["columns"] = (top, resids, atomic_numbers)
         else:
             _, resids, atomic_numbers = cached
         self.resids = resids
@@ -1317,10 +1339,9 @@ class Hydrophobicity(Feature):
 ###############################################################################
 # Label-Tyep Features
 ###############################################################################
-@annotate("cache.properties", category="cache")
 def cache_properties(trajectory, property_type, **kwargs):
     """
-    Cache the required atomic properties for the trajectory (called in the :func:`nearl.features.DynamicFeature.cache`).
+    Compute the requested atomic properties directly from the trajectory.
     Re-implement the previously cached properties in the Feature classes
 
     Notes
@@ -1378,8 +1399,30 @@ def cache_properties(trajectory, property_type, **kwargs):
       The **atom_type** needs the extra argument **element_type** (Atomic number of the element of interest).
     """
 
-    atoms = [i for i in trajectory.top.atoms]
+    atoms = list(trajectory.top.atoms)
     atom_numbers = np.array([i.atomic_number for i in atoms], dtype=int)
+    return _property_weights(
+        trajectory, property_type, atom_numbers, None, atoms, kwargs
+    )
+
+
+def _element_weights(table, numbers):
+    # Rebuild the small table so user changes to constants remain visible.
+    values = np.full(max(table) + 1, np.nan, dtype=np.float32)
+    values[list(table)] = list(table.values())
+    if numbers.size and (numbers.min() < 0 or numbers.max() >= len(values)):
+        return np.array([table[i] for i in numbers], dtype=np.float32)
+    weights = values[numbers]
+    if np.isnan(weights).any():
+        # Missing elements in sparse tables must retain the original KeyError.
+        return np.array([table[i] for i in numbers], dtype=np.float32)
+    return weights
+
+
+@annotate("cache.properties", category="cache")
+def _property_weights(trajectory, property_type, atom_numbers, resids, atoms, kwargs):
+    if atoms is None and property_type in (1, 26, 27):
+        atoms = trajectory.top.atoms
 
     if property_type == 1:
         # Atomic ID
@@ -1387,11 +1430,11 @@ def cache_properties(trajectory, property_type, **kwargs):
 
     elif property_type == 2:
         # Residue ID
-        cached_arr = np.array([i.resid for i in atoms], dtype=np.float32)
+        cached_arr = resids if resids is not None else [i.resid for i in atoms]
 
     elif property_type == 3:
         # Atomic number
-        cached_arr = np.array([i.atomic_number for i in atoms], dtype=np.float32)
+        cached_arr = atom_numbers
 
     elif property_type == 4:
         # Hybridization
@@ -1402,27 +1445,19 @@ def cache_properties(trajectory, property_type, **kwargs):
 
     elif property_type == 11:
         # Mass
-        cached_arr = np.array(
-            [constants.ATOMICMASS[i] for i in atom_numbers], dtype=np.float32
-        )
+        cached_arr = _element_weights(constants.ATOMICMASS, atom_numbers)
 
     elif property_type == 12:
         # Radius
-        cached_arr = np.array(
-            [constants.VDWRADII[i] for i in atom_numbers], dtype=np.float32
-        )
+        cached_arr = _element_weights(constants.VDWRADII, atom_numbers)
 
     elif property_type == 13:
         # Electronegativity
-        cached_arr = np.array(
-            [constants.ELECNEG[i] for i in atom_numbers], dtype=np.float32
-        )
+        cached_arr = _element_weights(constants.ELECNEG, atom_numbers)
 
     elif property_type == 14:
         # Hydrophobicity
-        elecnegs = np.array(
-            [constants.ELECNEG[i] for i in atom_numbers], dtype=np.float32
-        )
+        elecnegs = _element_weights(constants.ELECNEG, atom_numbers)
         cached_arr = np.abs(elecnegs - constants.ELECNEG[6])
 
     elif property_type == 15:
@@ -1593,8 +1628,24 @@ class DynamicFeature(Feature):
         Take the required weight type (self.weight_type) and cache the weights for each atom in the trajectory
         """
         super().cache(trajectory)  # Obtain the atomic number and residue IDs
-        self.cached_array = cache_properties(
-            trajectory, self.weight_type, **self.feature_args
+        # A cooperative mixin may edit the topology after Feature.cache.
+        # Only built-in classes can safely reuse the earlier columns.
+        if (
+            type(self) not in _BUILTIN_CACHES
+            or cache_properties is not _BUILTIN_CACHE_PROPERTIES
+            or Feature.cache is not _BUILTIN_CACHES[Feature]
+        ):
+            self.cached_array = cache_properties(
+                trajectory, self.weight_type, **self.feature_args
+            )
+            return
+        self.cached_array = _property_weights(
+            trajectory,
+            self.weight_type,
+            self.atomic_numbers,
+            self.resids,
+            None,
+            self.feature_args,
         )
 
     @annotate("DynamicFeature.query", category="query")
@@ -2156,6 +2207,29 @@ class LabelPCDT(LabelAffinity):
         result = self.base_value * (1 - 0.1 * penalty)
 
         return (result,)
+
+
+# Capture the original methods here, before applications can override a cache
+# and then import the producer. Some dynamic properties also call static caches.
+_BUILTIN_CACHE_PROPERTIES = cache_properties
+_BUILTIN_CACHES = {
+    cls: cls.cache
+    for cls in tuple(globals().values())
+    if isinstance(cls, type) and issubclass(cls, Feature)
+}
+
+
+def _can_share_topology(channels):
+    if cache_properties is not _BUILTIN_CACHE_PROPERTIES:
+        return False
+    if any(cls.cache is not method for cls, method in _BUILTIN_CACHES.items()):
+        return False
+    return all(
+        type(feat) in _BUILTIN_CACHES
+        and "cache" not in vars(feat)
+        and not (type(feat) is PartialCharge and feat.charge_type == "external")
+        for feat in channels
+    )
 
 
 ###############################################################################
