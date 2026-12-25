@@ -215,6 +215,16 @@ class Featurizer:
         """
         if parms is None:
             parms = {}
+        self.writer = kwargs.pop("writer", None)
+        if self.writer is not None:
+            from .io.writers import BaseWriter, HDF5Writer
+
+            if not isinstance(self.writer, BaseWriter):
+                raise TypeError("writer must be a BaseWriter instance")
+            if "outfile" in parms or "outfile" in kwargs:
+                raise ValueError("Specify the output destination only through writer")
+            if isinstance(self.writer, HDF5Writer):
+                parms = dict(parms, outfile=self.writer.outfile)
         # Check the essential parameters for the featurizer
         # assert "dimensions" in parms, "Please define the 'dimensions' in the parameter set"
         # assert ("lengths" in parms) or ("spacing" in parms), "Please define the 'lengths' or 'spacing' in the parameter set"
@@ -294,7 +304,9 @@ class Featurizer:
         # async HDF5 writer queue. Larger values allow the CPU producer to run
         # further ahead of the GPU consumer, at the cost of more memory.
         self._prefetch_capacity = int(parms.get("prefetch_capacity", 2))
-        self._writer_capacity = int(parms.get("writer_capacity", 16))
+        self._writer_capacity = int(
+            parms.get("writer_capacity", 16 if self.writer is None else 2)
+        )
 
         # Background CPU producer threads; each owns a private feature-set clone
         # and processes a disjoint subset of trajectories.
@@ -681,6 +693,50 @@ class Featurizer:
         thread, or a feature whose ``cache`` calls a kernel, would race on the
         shared device buffers.
         """
+        if self.writer is None:
+            self._run_legacy()
+            return
+        from ._output import BatchOutputManager
+        from .io.writers import HDF5Writer
+
+        with self.writer._session():
+            if isinstance(self.writer, HDF5Writer):
+                for f in self.FEATURESPACE:
+                    if (
+                        f.outfile is None
+                        or os.fsdecode(f.outfile) != self.writer.outfile
+                    ):
+                        raise ValueError("Conflicting feature and writer output paths")
+                if any(
+                    getattr(f.dump, "__func__", None) is not features._BUILTIN_DUMP
+                    for f in self.FEATURESPACE
+                ):
+                    logger.warning(
+                        "Custom dump detected. Using per-feature output for the whole run, ignoring batch writer options."
+                    )
+                    self._run_legacy()
+                    return
+            output = BatchOutputManager(self.FEATURESPACE, self.writer)
+            output.drain(self._pipeline(output), self._writer_capacity)
+
+    def iter_batches(self):
+        """Yield owned batches without retaining them or invoking a writer."""
+        from ._output import BatchOutputManager
+        from .io.writers import HDF5Writer
+
+        if self.writer is None or isinstance(self.writer, HDF5Writer):
+            raise ValueError("Streaming requires an in-memory writer")
+        with self.writer._session():
+            yield from self._pipeline(
+                BatchOutputManager(self.FEATURESPACE, self.writer)
+            )
+
+    def _run_legacy(self):
+        # Without a batch consumer the pipeline only submits to Feature.dump.
+        for _ in self._pipeline(None):
+            raise RuntimeError("Unexpected batch on legacy writer path")
+
+    def _pipeline(self, output):
         lanes = 1
         if os.getenv("NEARL_SHARED_QUERY") == "1":
             lanes = query_threads(min(self.TRAJECTORYNUMBER, self._producer_threads))
@@ -688,7 +744,6 @@ class Featurizer:
         features.Feature.gpu_busy_seconds = 0.0
 
         buffer = PrefetchBuffer(capacity=self._prefetch_capacity)
-        writer = AsyncWriter(self._dump_result, capacity=self._writer_capacity)
 
         if self._producer_threads <= 1:
             # Single-producer schedule: the producer owns the featurizer's
@@ -733,6 +788,11 @@ class Featurizer:
 
         # A thread limit can interrupt startup after other producers have
         # acquired native workers. Cancel the buffer and join only threads that started.
+        writer = (
+            AsyncWriter(self._dump_result, capacity=self._writer_capacity)
+            if output is None
+            else None
+        )
         started = []
         try:
             for producer in producers:
@@ -748,7 +808,18 @@ class Featurizer:
                     break
                 if item[0] is _ERROR:
                     raise item[1]
-                execute(item, writer.submit)
+                if output is None:
+                    execute(item if self.writer is None else item[1], writer.submit)
+                else:
+                    location, task = item
+                    execute(task, output.submit)
+                    batch = output.finish_task(location)
+                    if batch is not None:
+                        yield batch
+            if output is not None:
+                batch = output.take()
+                if batch is not None:
+                    yield batch
         finally:
             # Cancel first: a producer parked in put() on a full buffer would
             # hang the join below.
@@ -758,7 +829,8 @@ class Featurizer:
                     thread.join()
             try:
                 with nvtx_range("writer.close", category="wait"):
-                    writer.close()
+                    if writer is not None:
+                        writer.close()
             finally:
                 with nvtx_range("features.close", category="io"):
                     for feat in self.FEATURESPACE:
@@ -898,15 +970,21 @@ class Featurizer:
                     self.frame_slice = self.FRAMESLICES[bid]
                     frames = self.traj.xyz[self.FRAMESLICES[bid]]
                     if self.FOCALNUMBER > 0:
-                        for row in window_rows(
-                            self.FEATURESPACE,
-                            self.top,
-                            frames,
-                            self.FOCALPOINTS[bid],
-                            team=team,
+                        for observer, row in enumerate(
+                            window_rows(
+                                self.FEATURESPACE,
+                                self.top,
+                                frames,
+                                self.FOCALPOINTS[bid],
+                                team=team,
+                            )
                         ):
                             for task in plan.tasks(row):
-                                buffer.put(task)
+                                buffer.put(
+                                    task
+                                    if self.writer is None
+                                    else ((tid, self.frame_slice.start, observer), task)
+                                )
                             task_count += self.FEATURENUMBER
                     else:
                         # No focal points: focal-point-independent features
@@ -916,7 +994,12 @@ class Featurizer:
                                 queried = self.FEATURESPACE[fidx].query(
                                     self.top, frames, [0, 0, 0]
                                 )
-                            buffer.put((self.FEATURESPACE[fidx], queried))
+                            task = (self.FEATURESPACE[fidx], queried)
+                            buffer.put(
+                                task
+                                if self.writer is None
+                                else ((tid, self.frame_slice.start, -1), task)
+                            )
                             task_count += 1
 
                 log(
@@ -994,16 +1077,23 @@ class Featurizer:
                     worker.frame_slice = worker.FRAMESLICES[bid]
                     frames = worker.traj.xyz[worker.FRAMESLICES[bid]]
                     if worker.FOCALNUMBER > 0:
-                        for row in window_rows(
-                            worker.features,
-                            worker.traj.top,
-                            frames,
-                            worker.FOCALPOINTS[bid],
-                            consumers=self.FEATURESPACE,
-                            team=team,
+                        for observer, row in enumerate(
+                            window_rows(
+                                worker.features,
+                                worker.traj.top,
+                                frames,
+                                worker.FOCALPOINTS[bid],
+                                consumers=self.FEATURESPACE,
+                                team=team,
+                            )
                         ):
                             # Keep samples atomic across producers.
-                            buffer.put(list(plan.tasks(row)))
+                            tasks = list(plan.tasks(row))
+                            buffer.put(
+                                tasks
+                                if self.writer is None
+                                else ((tid, worker.frame_slice.start, observer), tasks)
+                            )
                             task_count += self.FEATURENUMBER
                     else:
                         # No focal points: focal-point-independent features
@@ -1015,7 +1105,11 @@ class Featurizer:
                                     worker.traj.top, frames, [0, 0, 0]
                                 )
                             bundle.append((self.FEATURESPACE[fidx], queried))
-                        buffer.put(bundle)
+                        buffer.put(
+                            bundle
+                            if self.writer is None
+                            else ((tid, worker.frame_slice.start, -1), bundle)
+                        )
                         task_count += len(bundle)
 
                 log(
@@ -1053,8 +1147,10 @@ class Featurizer:
 
     def loop_by_residue(self, restype, tag_limit=0):
         """
-        TO BE ADDED
+        Residue mode uses per-feature dump hooks.
         """
+        if self.writer is not None:
+            raise ValueError("Use outfile instead of writer with loop_by_residue")
         for tid in range(self.TRAJECTORYNUMBER):
             # Setup the trajectory and its related parameters such as slicing of the trajectory
             self.traj = self.TRAJLOADER[tid]

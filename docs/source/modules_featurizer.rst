@@ -60,3 +60,61 @@ eligible sample when this option is enabled.
    :members:
    :undoc-members:
    :show-inheritance:
+
+Batch writers
+~~~~~~~~~~~~~
+
+Pass a writer separately from the configuration dictionary. Register features,
+focus points and trajectories as usual and call engine.run().
+
+.. code-block:: python
+
+    from nearl.featurizer import Featurizer
+    from nearl.io import HDF5Writer, MemoryWriter
+
+    params = dict(dimensions=8, spacing=1.5, sigma=1, cutoff=3, time_window=33)
+    disk = Featurizer(params, writer=HDF5Writer("grids.h5", batch_size=32))
+
+    memory = MemoryWriter(batch_size=16)
+    engine = Featurizer(params, writer=memory)
+    # After engine.run(), memory["mass"] concatenates rows for outkey="mass".
+
+MemoryWriter retains every batch for the latest run. To stream with bounded
+memory, use the iterator instead of run. Close it when leaving early.
+
+.. code-block:: python
+
+    from contextlib import closing
+
+    with closing(engine.iter_batches()) as batches:
+        for batch in batches:
+            consume(batch["mass"], batch.trajectory_ids, batch.frame_indices)
+
+Every ResultBatch contains one array per nonempty, unique output key, with a
+leading sample axis. Sample IDs count from zero in consumption order. Trajectory
+IDs index the loader, frame indices identify the first frame of the window and
+observer indices refer to that window (-1 without focus points). Multi-producer
+order may vary. All columns of one sample stay together. The iterator skips
+writer callbacks. Only one stream or run may use a writer at a time.
+
+HDF5Writer appends aligned float32 datasets, one slice per channel per batch.
+Use a single writer per file. Existing datasets must have matching shapes,
+types and sample counts. The default grid chunk contains one sample. Set
+chunk_rows to tune reads, compression to select a filter, or preallocate=True
+to reserve one extra batch and trim it on close. A process crash can leave
+unused reserved rows. Batch size is a row limit. The default max_batch_bytes
+of 2 MiB also limits HDF5 buffering, with a minimum of one complete sample.
+The default writer queue holds two batches. On a handled write failure the
+writer attempts to trim the incomplete batch. This is not a transaction.
+
+Without a writer, existing outfile configuration and Feature.dump hooks work
+as before. With HDF5Writer, a custom dump triggers a warning and per-feature
+output for the whole run. Use the existing outfile API for loop_by_residue.
+Memory and custom batch writers receive the feature results directly, without
+calling dump. They require a fixed shape and dtype per key. NullWriter discards
+packed batches for benchmarking.
+
+To add a backend, subclass nearl.io.BaseWriter. Implement write_batch(batch)
+and optionally open(schema), flush() and close(). The schema maps output keys
+to feature instances. Read only their configuration. The main thread opens
+and closes the backend. A single worker handles write_batch with backpressure.

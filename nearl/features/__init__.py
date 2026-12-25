@@ -263,6 +263,7 @@ _BUILTIN_QUERIES = {
 }
 _BUILTIN_RUNS = {cls: cls.run for cls in _BUILTIN_QUERIES}
 _BUILTIN_MEASURE = Feature._measure
+_BUILTIN_DUMP = Feature.dump
 
 _BUILTIN_CACHE_PROPERTIES = cache_properties
 _BUILTIN_CACHES = {
