@@ -482,3 +482,22 @@ def test_dynamic_weights_follow_base_cache_edit(monkeypatch):
     atom = SimpleNamespace(atomic_number=1, resid=0)
     feat.cache(SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom])))
     np.testing.assert_array_equal(feat.cached_array, [8])
+
+
+def test_dynamic_weights_follow_cooperative_cache_edit():
+    from types import SimpleNamespace
+
+    from nearl.features import DensityFlow, Feature
+
+    class EditTopology(Feature):
+        def cache(self, trajectory):
+            super().cache(trajectory)
+            trajectory.top.atoms[0].atomic_number = 8
+
+    class EditedFlow(DensityFlow, EditTopology):
+        pass
+
+    atom = SimpleNamespace(atomic_number=1, resid=0)
+    feat = EditedFlow(weight_type="atomic_number")
+    feat.cache(SimpleNamespace(top=SimpleNamespace(n_atoms=1, atoms=[atom])))
+    np.testing.assert_array_equal(feat.cached_array, [8])

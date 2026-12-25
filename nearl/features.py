@@ -1600,8 +1600,11 @@ class DynamicFeature(Feature):
         Take the required weight type (self.weight_type) and cache the weights for each atom in the trajectory
         """
         super().cache(trajectory)  # Obtain the atomic number and residue IDs
+        # A cooperative mixin may edit the topology after Feature.cache.
+        # Only built-in classes can safely reuse the earlier columns.
         if (
-            cache_properties is not _BUILTIN_CACHE_PROPERTIES
+            type(self) not in _BUILTIN_CACHES
+            or cache_properties is not _BUILTIN_CACHE_PROPERTIES
             or Feature.cache is not _BUILTIN_CACHES[Feature]
         ):
             self.cached_array = cache_properties(
