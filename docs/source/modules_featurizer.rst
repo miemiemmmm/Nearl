@@ -95,14 +95,17 @@ leading sample axis. Sample IDs count from zero in consumption order. Trajectory
 IDs index the loader, frame indices identify the first frame of the window and
 observer indices refer to that window (-1 without focus points). Multi-producer
 order may vary. All columns of one sample stay together. The iterator skips
-writer callbacks. Only one stream or run may use a writer at a time.
+writer callbacks. If computation fails, it yields any remaining complete
+samples before raising the original exception on the next iteration.
+Only one stream or run may use a writer at a time.
 
 HDF5Writer appends aligned float32 datasets, one slice per channel per batch.
 Use a single writer per file. Existing datasets must have matching shapes,
 types and sample counts. The default grid chunk contains one sample. Set
 chunk_rows to tune reads, compression to select a filter, or preallocate=True
 to reserve one extra batch and trim it on close. A process crash can leave
-unused reserved rows. Batch size is a row limit. The default max_batch_bytes
+unused reserved rows. Explicit gzip compression honors a nonzero feature
+compression level. Batch size is a row limit. The default max_batch_bytes
 of 2 MiB also limits HDF5 buffering, with a minimum of one complete sample.
 The default writer queue holds two batches. On a handled write failure the
 writer attempts to trim the incomplete batch. This is not a transaction.

@@ -251,3 +251,82 @@ def test_batch_options_and_residue_mode(tmp_path):
         Featurizer({"outfile": str(tmp_path / "x")}, writer=MemoryWriter())
     with pytest.raises(ValueError, match="loop_by_residue"):
         engine(NullWriter()).loop_by_residue("single")
+
+
+@pytest.mark.parametrize("values", [(8.0, 12.0), (12.0, 8.0)])
+def test_stepping_crosses_clamp(values):
+    from nearl.features import LabelStepping
+
+    class Step(LabelStepping):
+        def __init__(self):
+            Feature.__init__(self, outkey="step", outshape=(None,))
+
+        def cache(self, trajectory):
+            self.base_value = np.float64(values[int(trajectory.identity)])
+
+    writer = MemoryWriter(batch_size=3)
+    e = engine(writer)
+    e.register_feature(Step())
+    e.run()
+    assert writer["step"].dtype == np.float64
+    np.testing.assert_array_equal(
+        writer["step"], np.repeat([min(v // 2, 5) for v in values], 4)
+    )
+
+
+def test_hdf_pre38_dataset_options(tmp_path, monkeypatch):
+    create = h5py.Group.create_dataset
+
+    def legacy(group, name, *args, **kwargs):
+        assert "rdcc_nbytes" not in kwargs
+        return create(group, name, *args, **kwargs)
+
+    monkeypatch.setattr(h5py.version, "version_tuple", (3, 7, 0))
+    monkeypatch.setattr(h5py.Group, "create_dataset", legacy)
+    engine(HDF5Writer(tmp_path / "legacy.h5")).run()
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+def test_hdf_nonfinite_repair_before_cast(tmp_path, dtype, monkeypatch):
+    writer = HDF5Writer(tmp_path / "nonfinite.h5")
+    e = engine(writer)
+    grid = np.zeros((2, 3, 4), dtype=dtype)
+    grid[0, 0, :3] = [np.nan, np.inf, -np.inf]
+    monkeypatch.setattr(e.FEATURESPACE[1], "run", lambda value: grid)
+    with np.errstate(over="ignore"):
+        expected = np.nan_to_num(grid).astype(np.float32)
+        e.run()
+    with h5py.File(writer.outfile) as h:
+        np.testing.assert_array_equal(h["grid"][0], expected)
+    assert np.isnan(grid[0, 0, 0])
+
+
+def test_hdf_explicit_gzip_uses_feature_level(tmp_path):
+    writer = HDF5Writer(tmp_path / "gzip.h5", compression="gzip")
+    e = engine(writer)
+    e.FEATURESPACE[1].hdf_compress_level = 9
+    e.run()
+    with h5py.File(writer.outfile) as h:
+        assert h["grid"].compression_opts == 9
+
+
+def test_stream_failure_yields_only_complete_samples(monkeypatch):
+    writer = MemoryWriter(batch_size=3)
+    e = engine(writer)
+
+    def fail(value):
+        if value >= 100:
+            raise RuntimeError("interrupted grid")
+        return np.full((2, 3, 4), -value)
+
+    monkeypatch.setattr(e.FEATURESPACE[1], "run", fail)
+    with closing(e.iter_batches()) as stream:
+        first = next(stream)
+        tail = next(stream)
+        np.testing.assert_array_equal(first.sample_ids, [0, 1, 2])
+        np.testing.assert_array_equal(tail.sample_ids, [3])
+        np.testing.assert_array_equal(tail["label"], [21])
+        np.testing.assert_array_equal(tail["grid"], -21)
+        with pytest.raises(RuntimeError, match="interrupted grid"):
+            next(stream)
+    assert not writer.batches
