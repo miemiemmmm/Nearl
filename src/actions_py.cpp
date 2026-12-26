@@ -88,6 +88,26 @@ const int *check_grid(const py::buffer_info &coords, const py::buffer_info &weig
   return dims;
 }
 
+// A Gaussian normalization box includes the padded lattice even on a 1x1x1
+// output. An integral center can span 2 * radius + 1 points on every axis.
+void check_normalization_box(const int *dims, float spacing, float cutoff,
+                             py::ssize_t coordinate_count) {
+  if (coordinate_count == 0)
+    return;
+  constexpr long long max_width = 1290;
+  static_assert(max_width * max_width * max_width <= INT_MAX &&
+                (max_width + 1) * (max_width + 1) * (max_width + 1) > INT_MAX);
+  if (static_cast<double>(cutoff) >= (max_width / 2) * static_cast<double>(spacing) ||
+      !std::isfinite(cutoff + spacing) || !std::isnormal(spacing))
+    throw py::value_error("Gaussian normalization box exceeds the supported index range (cutoff / "
+                          "spacing must be below 645 and padding must be representable)");
+  // Include one extra lattice step for rounding in the device padding calculation.
+  const int padding = static_cast<int>(static_cast<double>(cutoff) / spacing) + 2;
+  for (int i = 0; i < 3; ++i)
+    if (dims[i] > INT_MAX - 2 * padding)
+      throw py::value_error("Padded grid exceeds the supported index range");
+}
+
 void check_sigma(float sigma) {
   if (!std::isfinite(sigma) || sigma <= 0)
     throw py::value_error("sigma must be finite and positive");
@@ -272,6 +292,7 @@ CommandExecution do_voxelize(FloatInput arr_coords, FloatInput arr_weights, IntI
 
   check_sigma(sigma);
   const int *dims = check_grid(buf_coords, buf_weights, buf_dims, false, spacing, cutoff);
+  check_normalization_box(dims, spacing, cutoff, buf_coords.size);
   const int atom_nr = buf_coords.shape[0];
   const int gridpoint_nr = dims[0] * dims[1] * dims[2];
 
@@ -371,6 +392,7 @@ CommandExecution do_traj_voxelize(FloatInput arr_traj, FloatInput arr_weights, I
 
   check_sigma(sigma);
   const int *dims = check_grid(buf_traj, buf_weights, buf_dims, true, spacing, cutoff);
+  check_normalization_box(dims, spacing, cutoff, buf_traj.size);
   const int frame_nr = buf_traj.shape[0];
   const int atom_nr = buf_traj.shape[1];
   const int gridpoint_nr = dims[0] * dims[1] * dims[2];
@@ -397,6 +419,7 @@ py::array_t<float> density_channels(FloatInput xyz, FloatInput weights, IntInput
   const int channels = weights.shape(0);
   const int *dims =
       check_grid(xyz.request(), weights.request(), grid.request(), true, spacing, cutoff, channels);
+  check_normalization_box(dims, spacing, cutoff, xyz.size());
   const int points = dims[0] * dims[1] * dims[2];
   const int frames = xyz.shape(0), atoms = xyz.shape(1);
   const float *coords = xyz.data(), *columns = weights.data();
@@ -411,13 +434,24 @@ py::array_t<float> density_channels(FloatInput xyz, FloatInput weights, IntInput
   return out;
 }
 
-CommandExecution do_aggregation(FloatInput arr, const int type_agg) {
+CommandExecution do_aggregation(py::object source, const int type_agg) {
   check_aggregation(type_agg);
-  py::buffer_info buf_arr = arr.request();
-
-  const int frame_nr = buf_arr.shape[0];
-  const int gridpoint_nr = buf_arr.shape[1];
-
+  // Check before narrowing dimensions or materializing a strided or non-float input.
+  auto arr = py::array::ensure(source);
+  if (!arr)
+    throw py::type_error("Expected an array-like aggregation input");
+  if (arr.ndim() != 2 || arr.shape(1) < 1)
+    throw py::value_error("Expected (frames, grid points) with at least one grid point");
+  if (arr.shape(0) > MAX_FRAME_NUMBER)
+    throw std::runtime_error("The number of frames " + std::to_string(arr.shape(0)) +
+                             " exceeds the maximum of " + std::to_string(MAX_FRAME_NUMBER));
+  // With zero frames the kernel still writes one zero per grid point.
+  if (arr.shape(1) > INT_MAX / std::max<py::ssize_t>(1, arr.shape(0)))
+    throw py::value_error("Aggregation input exceeds the supported index range");
+  const int frame_nr = arr.shape(0);
+  const int gridpoint_nr = arr.shape(1);
+  FloatInput input(arr);
+  py::buffer_info buf_arr = input.request();
   CommandExecution result(gridpoint_nr);
 
   {
@@ -580,6 +614,7 @@ void density_channels_into(FloatInput xyz, FloatInput weights, IntInput grid, fl
   const int channels = weights.shape(0);
   const int *dims =
       check_grid(xyz.request(), weights.request(), grid.request(), true, spacing, cutoff, channels);
+  check_normalization_box(dims, spacing, cutoff, xyz.size());
   const int points = dims[0] * dims[1] * dims[2];
   if (out.is_none() || row < 0 || row >= rows || rows > INT_MAX / channels / points)
     throw py::value_error("Invalid CUDA output batch or row");
@@ -601,6 +636,7 @@ py::object do_voxelize_dlpack(FloatInput arr_coords, FloatInput arr_weights, Int
 
   check_sigma(sigma);
   const int *dims = check_grid(buf_coords, buf_weights, buf_dims, false, spacing, cutoff);
+  check_normalization_box(dims, spacing, cutoff, buf_coords.size);
   const int atom_nr = buf_coords.shape[0];
 
   // Destroyed after the GIL is reacquired below: releasing an imported tensor
@@ -626,6 +662,7 @@ py::object do_traj_voxelize_dlpack(FloatInput arr_traj, FloatInput arr_weights, 
 
   check_sigma(sigma);
   const int *dims = check_grid(buf_traj, buf_weights, buf_dims, true, spacing, cutoff);
+  check_normalization_box(dims, spacing, cutoff, buf_traj.size);
   const int frame_nr = buf_traj.shape[0];
   const int atom_nr = buf_traj.shape[1];
 
