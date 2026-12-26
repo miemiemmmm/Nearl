@@ -80,3 +80,10 @@ def test_aggregation_array_likes():
     np.testing.assert_array_equal(cuda.aggregate([[1, 2], [3, 4]], 1), [2, 3])
     pending = cuda._dispatch_aggregate(((1, 2), (3, 4)), 1)
     np.testing.assert_array_equal(pending.result(), [2, 3])
+
+
+@pytest.mark.parametrize("dispatch", [cuda.aggregate, cuda._dispatch_aggregate])
+@pytest.mark.parametrize("series", [np.array([["bad"]]), [[object()]]])
+def test_aggregation_conversion_type_error(dispatch, series):
+    with pytest.raises(TypeError):
+        dispatch(series, 1)

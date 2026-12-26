@@ -349,7 +349,10 @@ template <typename Seq> __device__ float slope_device(Seq arr, const int N) {
     sum_x += i;
     sum_y += arr[i];
     sum_xy += i * arr[i];
-    sum_x2 += i * i;
+    // A frame index fits in 16 bits. Square it exactly before rounding to float,
+    // including indices above 46340 where signed multiplication would overflow.
+    static_assert(MAX_FRAME_NUMBER <= 65536);
+    sum_x2 += static_cast<unsigned>(i) * static_cast<unsigned>(i);
   }
 
   const float denom = N * sum_x2 - sum_x * sum_x;

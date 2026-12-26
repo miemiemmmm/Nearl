@@ -450,7 +450,10 @@ CommandExecution do_aggregation(py::object source, const int type_agg) {
     throw py::value_error("Aggregation input exceeds the supported index range");
   const int frame_nr = arr.shape(0);
   const int gridpoint_nr = arr.shape(1);
-  FloatInput input(arr);
+  // Match the original pybind11 FloatInput caster for failed conversions.
+  auto input = FloatInput::ensure(arr);
+  if (!input)
+    throw py::type_error("Expected aggregation input convertible to float32");
   py::buffer_info buf_arr = input.request();
   CommandExecution result(gridpoint_nr);
 
