@@ -134,8 +134,18 @@ __global__ void frame_interp_global(const float *coords_frame, float *weights_fr
                           static_cast<int>(floorf((coord[1] + cutoff) / spacing)),
                           static_cast<int>(floorf((coord[2] + cutoff) / spacing))};
 
-  int x, y, z;
-  float grid_x, grid_y, grid_z, dist_sq;
+  const auto distance_sq = [&](int x, int y, int z) {
+    const float grid_x = x * spacing;
+    const float grid_y = y * spacing;
+    const float grid_z = z * spacing;
+
+    // Use identical rounding in both passes. Hoisting
+    // dz * dz as a separately rounded product can change cutoff membership.
+    const float dx = coord[0] - grid_x;
+    const float dy = coord[1] - grid_y;
+    const float dz = coord[2] - grid_z;
+    return __fmaf_rn(dz, dz, __fmaf_rn(dx, dx, dy * dy));
+  };
 
   float inv_sum = weight;
   if (!Shared || normalize_count > 0) {
@@ -153,28 +163,37 @@ __global__ void frame_interp_global(const float *coords_frame, float *weights_fr
     const int n_nz = nhi_z - nlo_z + 1;
     const int norm_box_nr = (n_nx > 0 && n_ny > 0 && n_nz > 0) ? n_nx * n_ny * n_nz : 0;
 
-    const BoxIndex<Large> norm_idx(n_ny, n_nz, norm_box_nr);
-    for (int bid = tid; bid < norm_box_nr; bid += num_threads) {
-      const int3 offset = norm_idx.offset(bid);
-      x = nlo_x + offset.x;
-      y = nlo_y + offset.y;
-      z = nlo_z + offset.z;
-
-      grid_x = x * spacing;
-      grid_y = y * spacing;
-      grid_z = z * spacing;
-
-      dist_sq = (coord[0] - grid_x) * (coord[0] - grid_x) +
-                (coord[1] - grid_y) * (coord[1] - grid_y) +
-                (coord[2] - grid_z) * (coord[2] - grid_z);
+    const auto accumulate = [&](int x, int y, int z) {
+      const float dist_sq = distance_sq(x, y, z);
       if (dist_sq < cutoff_sq) {
         const float value = gaussian_map_device(sqrt(dist_sq), 0.0f, sigma);
-        // Keep the shared sum rounded like the large-box single-channel
+        // Keep both large-box paths rounded like the original single-channel
         // reduction even when fast math would contract the final multiply.
-        if constexpr (Shared)
+        if constexpr (Large)
           local_sum = __fadd_rn(local_sum, value);
         else
           local_sum += value;
+      }
+    };
+
+    // When the row width divides the block size, each lane sees just
+    // one z coordinate. Decode power-of-two planes with shifts and masks.
+    const auto power_of_two = [](int n) { return n > 0 && n <= BLOCK_SIZE && (n & (n - 1)) == 0; };
+    if (Large && num_threads == BLOCK_SIZE && power_of_two(n_nz) && power_of_two(n_ny)) {
+      const int zbits = __ffs(n_nz) - 1;
+      const int plane_bits = zbits + __ffs(n_ny) - 1;
+      const int z = nlo_z + (tid & (n_nz - 1));
+#pragma unroll 4
+      for (int bid = tid; bid < norm_box_nr; bid += BLOCK_SIZE) {
+        const int x = nlo_x + (bid >> plane_bits);
+        const int y = nlo_y + ((bid >> zbits) & (n_ny - 1));
+        accumulate(x, y, z);
+      }
+    } else {
+      const BoxIndex<Large> norm_idx(n_ny, n_nz, norm_box_nr);
+      for (int bid = tid; bid < norm_box_nr; bid += num_threads) {
+        const int3 offset = norm_idx.offset(bid);
+        accumulate(nlo_x + offset.x, nlo_y + offset.y, nlo_z + offset.z);
       }
     }
 
@@ -222,19 +241,16 @@ __global__ void frame_interp_global(const float *coords_frame, float *weights_fr
   const int scatter_box_nr = (s_nx > 0 && s_ny > 0 && s_nz > 0) ? s_nx * s_ny * s_nz : 0;
 
   const BoxIndex<Large> scatter_idx(s_ny, s_nz, scatter_box_nr);
+
+  // Expose independent distance and address calculations across scatter iterations.
+#pragma unroll(Large ? 4 : 1)
   for (int bid = tid; bid < scatter_box_nr; bid += num_threads) {
     const int3 offset = scatter_idx.offset(bid);
-    x = slo_x + offset.x;
-    y = slo_y + offset.y;
-    z = slo_z + offset.z;
+    const int x = slo_x + offset.x;
+    const int y = slo_y + offset.y;
+    const int z = slo_z + offset.z;
 
-    grid_x = x * spacing;
-    grid_y = y * spacing;
-    grid_z = z * spacing;
-
-    dist_sq = (coord[0] - grid_x) * (coord[0] - grid_x) +
-              (coord[1] - grid_y) * (coord[1] - grid_y) + (coord[2] - grid_z) * (coord[2] - grid_z);
-
+    const float dist_sq = distance_sq(x, y, z);
     if (dist_sq < cutoff_sq) {
       const int gid = (x * dims.y + y) * dims.z + z;
       atomicAdd(frame_output + gid, gaussian_map_device(sqrt(dist_sq), 0.0f, sigma) * inv_sum);
