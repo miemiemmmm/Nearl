@@ -152,3 +152,25 @@ def test_the_python_and_cuda_limits_agree(device_context):
     weights = np.ones(frames * 2, dtype=np.float32)
     with pytest.raises(ValueError, match=str(constants.MAX_FRAME_NUMBER)):
         commands.density_flow(traj, weights, GRID, 1.0, 2.0, 1.0, 1)
+
+
+@pytest.mark.parametrize("frames", [46341, 46342, 50000, constants.MAX_FRAME_NUMBER])
+def test_drift_across_signed_square_limit(frames, device_context):
+    # The first overflowing signed square is 46341**2 (frame index, not count).
+    x = np.arange(frames, dtype=np.float32)
+    series = np.column_stack((x, -2 * x, np.ones_like(x)))
+    expected = [slope_reference(col.astype(np.float64)) for col in series.T]
+    result = all_actions.aggregate(series, 8)
+    np.testing.assert_allclose(result, expected, rtol=1e-4, atol=1e-7)
+
+
+def test_drift_long_trajectory_paths(device_context):
+    frames = constants.MAX_FRAME_NUMBER
+    xyz = np.zeros((frames, 1, 3), np.float32)
+    weights = np.arange(frames, dtype=np.float32)
+    # A single coincident point receives the entire weight in both kernels.
+    args = xyz, weights, (1, 1, 1), 1.0, 0.5
+    density = all_actions.density_flow(*args, 1.0, 8)
+    observer = all_actions.marching_observer(*args, 12, 8)
+    np.testing.assert_allclose(density, 1.0, rtol=1e-4)
+    np.testing.assert_allclose(observer, 1.0, rtol=1e-4)
