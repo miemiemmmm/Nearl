@@ -109,7 +109,7 @@ private:
     size_t capacity = 0;
   };
 
-  void *resize_buffer(Buffer &buffer, size_t bytes, bool pinned);
+  void *resize_buffer(size_t slot, size_t bytes, bool pinned);
   bool pending_ = false;
   int device_ = -1;
   bool initialized_ = false;

@@ -515,3 +515,39 @@ def test_shared_normalization_zero_total_inside_grid():
     args = ((7, 8, 9), 0.5, 3.0, 0.001)
     actual = cuda._density_channels(xyz, weights, *args, 1)
     np.testing.assert_array_equal(actual, 0)
+
+
+@requires_extension
+def test_trajectory_scratch_growth_and_reuse():
+    """Large grids should not double scratch just past a power of two."""
+    from nearl import all_actions as cuda
+    from nearl import commands
+
+    commands.finalize_context()
+    commands.init_context()
+    try:
+        dims = (64, 64, 64)  # One MiB per frame.
+        for frames, capacity in [(32, 32), (33, 36), (36, 36), (37, 40), (31, 40)]:
+            xyz = np.zeros((frames, 1, 3), dtype=np.float32)
+            weights = np.arange(frames, dtype=np.float32)
+            # Only the coincident lattice point lies inside the strict cutoff.
+            actual = cuda.density_flow(xyz, weights, dims, 1.0, 0.5, 1.0, 1)
+            expected = np.zeros(dims, dtype=np.float32)
+            expected[0, 0, 0] = weights.mean()
+            np.testing.assert_allclose(
+                actual.reshape(dims), expected, atol=1e-6, rtol=1e-6
+            )
+            assert cuda._buffer_capacity("trajectory") == capacity << 20
+    finally:
+        commands.finalize_context()
+    commands.init_context()
+    try:
+        assert cuda._buffer_capacity("trajectory") == 0
+        # A non-aligned grid just above 32 MiB must round up, never down.
+        dims = (64, 64, 65)
+        xyz = np.empty((32, 0, 3), np.float32)
+        result = cuda.density_flow(xyz, np.empty(0, np.float32), dims, 1.0, 0.5, 1.0, 1)
+        np.testing.assert_array_equal(result, 0)
+        assert cuda._buffer_capacity("trajectory") == 36 << 20
+    finally:
+        commands.finalize_context()
