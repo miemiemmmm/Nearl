@@ -44,7 +44,3 @@ Indices and tables
 * :ref:`genindex`
 * :ref:`modindex`
 * :ref:`search`
-
-.. include:: ../../README.rst
-   :start-after: .. begin-citation
-   :end-before: .. end-citation

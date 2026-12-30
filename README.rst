@@ -67,7 +67,6 @@ per axis span a 16 Å box at 0.5 Å spacing. For larger trajectories, use
 `multi-channel walkthrough <https://nearl.readthedocs.io/en/latest/quick_start.html>`_
 and `writer guide <https://nearl.readthedocs.io/en/latest/modules_featurizer.html>`_.
 
-.. begin-citation
 
 Citation
 --------
@@ -95,8 +94,6 @@ If Nearl contributes to your work, please cite the following article:
     month = may
   }
 
-
-.. end-citation
 
 License
 -------
