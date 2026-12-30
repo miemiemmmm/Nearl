@@ -173,3 +173,67 @@ def test_single_channel_operator_and_device_fallback():
     assert _run(plan, [(2,), (3,)]) == [2, 3]
     assert _run(plan, [(2,), (3,)], Device()) == []
     assert calls == [1, 1, 2, 3]
+
+
+def test_native_operator_adapter():
+    import numpy as np
+
+    registry = BackendRegistry()
+
+    @FeatureCapabilities("cpu", "test.square")
+    class Square(Plain):
+        def run(self, value):
+            return value**2
+
+    def pack(batch):
+        return (np.asarray([value for _, (value,) in batch]),)
+
+    registry.register_native("cpu", "test.square", np.square, pack=pack, max_channels=4)
+    plan = ExecutionPlan([Square(), Square()], registry)
+    assert _run(plan, [(2,), (3,)]) == [4, 9]
+
+
+def test_native_operator_failure_never_retries():
+    registry = BackendRegistry()
+
+    @FeatureCapabilities("cuda", "test.raises")
+    class Custom(Plain):
+        pass
+
+    def kernel(*args):
+        raise RuntimeError("native failure")
+
+    registry.register_native("cuda", "test.raises", kernel, pack=lambda batch: ())
+    with pytest.raises(RuntimeError, match="native failure"):
+        _run(ExecutionPlan([Custom()], registry), [(1,)])
+
+
+def test_registered_cuda_extension():
+    import numpy as np
+
+    cuda = pytest.importorskip("nearl.all_actions")
+    try:
+        cuda.init_context()
+    except RuntimeError as err:
+        pytest.skip(f"No CUDA device: {err}")
+
+    registry = BackendRegistry()
+
+    @FeatureCapabilities("cuda", "test.mean")
+    class Mean(Plain):
+        def run(self, value):
+            return value.mean()
+
+    def pack(batch):
+        # One frame series per column of the native aggregation matrix.
+        return np.column_stack([col for _, (col,) in batch]), 1
+
+    registry.register_native(
+        "cuda", "test.mean", cuda.aggregate, pack=pack, max_channels=4
+    )
+    try:
+        plan = ExecutionPlan([Mean(), Mean()], registry)
+        inputs = [(np.arange(5, dtype=np.float32),), (np.ones(5, np.float32),)]
+        np.testing.assert_array_equal(_run(plan, inputs), [2, 1])
+    finally:
+        cuda.finalize_context()
