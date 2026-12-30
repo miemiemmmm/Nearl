@@ -38,25 +38,25 @@ Welcome to Nearl's documentation!
 
 
 .. toctree::
-   :maxdepth: 0
+   :maxdepth: 1
+   :caption: Advanced Usage
+
+   execution
+   outputs
+   extending
+   performance
+
+
+.. toctree::
+   :maxdepth: 1
    :caption: API Reference
-   
+
    modules_features
    modules_featurizer
    modules_traj
    modules_trajloader
    modules_commands
    modules_nearl
-
-
-.. toctree::
-   :maxdepth: 1
-   :caption: Advanced usage
-
-   execution
-   outputs
-   extending
-   performance
 
 
 Indices and tables
