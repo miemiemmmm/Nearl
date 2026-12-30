@@ -1,43 +1,39 @@
-Verify installation
--------------------
-Run the following command to check the installation of major components from Nearl:
+Verify the installed package
+============================
+
+Run these checks outside the repository. Isolated mode ignores the working
+directory and ``PYTHONPATH``, so a local build cannot mask an incomplete
+installation in the active environment.
 
 .. code-block:: bash
 
-  python -m nearl.valid_installation
+   cd ~
+   python -I -c "import pytraj, nearl; from nearl import host_actions, features, featurizer; print(nearl.__version__, host_actions.__file__)"
 
-The **static** checks need no GPU, so a build can be verified on a GPU-less login
-node before an allocation is spent on it. They confirm that the core modules and
-the PyTraj backend import, that the compiled ``nearl.all_actions`` extension
-exports every expected symbol, and which GPU architectures are baked into it.
+A CPU build can print ``Could not import all_actions submodule`` during
+import. This is expected when you intentionally skipped CUDA. Check that
+the host extension path still prints.
 
-The **runtime** checks need a visible CUDA device and are reported as ``SKIPPED``
-rather than ``OK`` when there is none. They report the device, compare its compute
-capability against the architectures embedded in the extension, and run a small
-voxelization to confirm the kernels actually execute.
+For a **CPU-only build**, skip the remaining CUDA checks and try
+:doc:`tutorial6` for a first CPU grid. The CUDA validator expects the compiled
+``all_actions`` module even on a machine without a visible GPU.
 
-Following is an example output from the validation.
+For a **CUDA build**, activate the same environment and reload the toolkit
+module or runtime library path in each new shell. On a login node, verify the imports, exported symbols
+and embedded architectures. Device checks can be skipped.
 
 .. code-block:: bash
 
-  $ python -m nearl.valid_installation
-  Nearl version 0.1.0
+   python -I -m nearl.valid_installation
 
-  Static checks (no GPU required)
-    1 core modules........................ OK
-    2 pytraj backend...................... OK (3.0.0.dev0)
-    3 CUDA extension symbols.............. OK (6 symbols)
-    4 embedded GPU architectures.......... OK (SASS sm_86; PTX sm_86)
+On the target GPU node require the runtime checks as well. These check
+device compatibility and run a small voxelization. If you plan to use
+DLPackWriter, verify PyTorch independently.
 
-  Runtime checks (CUDA device required)
-    5 CUDA device......................... OK (1 device(s), sm_86)
-    6 architecture compatibility.......... OK (device sm_86 has native SASS)
-    7 GPU voxelization.................... OK (grid sum 92.28)
+.. code-block:: bash
 
-  Installation validation successful: 7 checks passed.
+   python -I -m nearl.valid_installation --require-gpu
+   python -I -c "import torch; print(torch.ones(1, device='cuda'))"
 
-.. note::
-
-  The command exits non-zero only when a check *fails*; skipped checks do not.
-  Pass ``--require-gpu`` to turn a missing CUDA device into a failure, which is
-  what a CI job running on a GPU node wants.
+Continue to :doc:`quick_start` once the GPU checks pass.
+See :doc:`troubleshooting` if a check fails.

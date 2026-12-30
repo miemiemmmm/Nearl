@@ -1,5 +1,7 @@
-Visualize the features
-======================
+:orphan:
+
+Feature Visualization
+=====================
 
 Run :doc:`quick_start` first and set ``FEATURES`` to the HDF5 path printed
 by the script. The following commands inspect row zero of the protein

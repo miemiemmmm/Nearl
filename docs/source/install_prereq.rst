@@ -1,25 +1,64 @@
-Prerequisites
--------------
-Before installing Nearl, ensure that the following software is installed on your operating system:
+Prepare a Linux environment
+===========================
 
-- A C++ compiler: `g++ <https://gcc.gnu.org/>`_
-- A CUDA compiler: `nvcc <https://developer.nvidia.com/cuda-downloads>`_
-- **Optional**: 
-  
-  - A Python environment manager: `conda <https://docs.conda.io/en/latest/miniconda.html>`_, `micromamba <https://mamba.readthedocs.io/en/latest/user_guide/micromamba.html>`_ or others
-  - A partial charge calculator (if partial charge is not readily available from the topology): `ChargeFW2 <https://github.com/sb-ncbr/ChargeFW2>`_ 
-  - Visualization and surface calculation: `SiESTA-Surf <https://github.com/miemiemmmm/SiESTA>`_ and `Open3D <https://www.open3d.org/>`_
-  - In-notebook trajectory viewing (``Trajectory.visualize()``): `NGLView <https://github.com/nglviewer/nglview>`_
+Install Git, GNU Make and a C++17 compiler (``g++``). Use a fresh checkout
+so that a previous build cannot supply stale shared libraries. For the
+downloadable data examples, install ``wget`` and ``tar``.
 
-.. tip:: 
+The following environment follows the CPU test job and uses Python 3.12.
+AmberTools supplies PyTraj. Check that the import works before building
+Nearl. Use a shell initialized for
+`micromamba <https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html>`_.
+Clone the repository once and record the revision for reproducibility.
+For a release, check out its matching tag before installation.
 
-  For Linux users, `micromamba <https://mamba.readthedocs.io/en/latest/user_guide/micromamba.html>`_ is the recommended for Python package management due to its rapid dependency resolution and standalone installation of itself and packages. 
-  The code snippet below installs ``micromamba`` in the ``/tmp/micromamba`` directory. Modify the directory path as needed to suit your preferences. To completely uninstall ``micromamba`` and its associated environments, simply delete the specified directory.
+.. code-block:: bash
 
-  .. code-block:: bash 
+   git clone https://github.com/miemiemmmm/Nearl.git
+   cd Nearl
+   git rev-parse HEAD
 
-    curl -s https://gist.githubusercontent.com/miemiemmmm/40d2e2b49e82d682ef5a7b2aa94a243f/raw/b9a3e3c916cbee42b2cfedcda69d2db916e637c0/install_micromamba.sh | bash -s -- /tmp/micromamba
+CPU environment
+---------------
 
-.. (Conda's dependency resolution is tooooooooo slow for AmberTools 🥵)
+.. code-block:: bash
 
+   micromamba create -n nearl -c conda-forge python=3.12 pip setuptools wheel \
+       pybind11 ambertools numpy scipy h5py pytorch-cpu rdkit openbabel \
+       scikit-learn joblib
+   micromamba activate nearl
+   python -c "import pytraj, torch, rdkit, openbabel; print(pytraj.__version__)"
+   python3-config --includes
 
+CUDA environment
+----------------
+
+For PyTorch CUDA tensors, use this environment instead of the CPU one.
+
+.. code-block:: bash
+
+   micromamba create -n nearl-gpu -c conda-forge python=3.12 pip setuptools wheel \
+       pybind11 ambertools numpy scipy h5py pytorch-gpu rdkit openbabel \
+       scikit-learn joblib
+   micromamba activate nearl-gpu
+   python -c "import pytraj, torch, rdkit, openbabel; print(pytraj.__version__)"
+   python3-config --includes
+
+PyTorch and Nearl are built separately. Compiling Nearl's CUDA extension
+requires the CUDA toolkit with ``nvcc``, headers and the CUDA runtime.
+Use your cluster's toolkit module or follow the
+`NVIDIA Linux installation guide <https://docs.nvidia.com/cuda/cuda-installation-guide-linux/>`_
+for the driver and host compiler requirements of your toolkit.
+Nearl CI checks compilation with CUDA 12.6 and 13.2.
+
+Optional components
+-------------------
+
+* The native chemistry extension needs matching Open Babel development
+  headers. See :ref:`native-chemistry`.
+* :doc:`intro_visual` describes the optional SiESTA-Surf and Open3D viewers.
+  Notebook trajectory viewing uses NGLView.
+* For charges, check whether your topology supplies them before choosing
+  an external calculator such as ChargeFW2.
+
+Continue to :doc:`install_steps`.

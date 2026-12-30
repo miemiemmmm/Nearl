@@ -6,13 +6,22 @@ Nearl
    :end-before: Feature Representations
 
 .. toctree::
-   :maxdepth: 2
-   :caption: Get started
+   :maxdepth: 1
+   :caption: Getting Started
 
+   introduction
    installation
    quick_start
-   intro_visual
+   troubleshooting
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Scientific Concepts
+
+   representations
    intro_dynfeat
+   science
+   citation
 
 .. toctree::
    :maxdepth: 1
@@ -37,6 +46,12 @@ Nearl
    modules_commands
    modules_nearl
 
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Release Notes
+
+   changelog
 
 Indices and tables
 ==================
