@@ -1067,3 +1067,224 @@ def test_single_channel_ignores_unused_worker_setting(monkeypatch):
     monkeypatch.setattr(DensityFlow, "run", lambda *args: np.zeros((8, 8, 8)))
     monkeypatch.setattr(DensityFlow, "dump", lambda *args: None)
     _pipeline({"element": _channels()["element"]}, systems=("a",)).run()
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_opted_in_shared_plugin(monkeypatch, threads):
+    from nearl.backends import FeatureCapabilities
+
+    @FeatureCapabilities(shared_query=True)
+    class Descriptor(DensityFlow):
+        def run(self, coords, weights):
+            received.append((coords.copy(), weights.copy()))
+            coords.fill(-1)
+            return np.zeros((8, 8, 8), np.float32)
+
+        def dump(self, result):
+            pass
+
+    monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
+    channels = {
+        str(i): Descriptor(
+            weight_type="atomic_number", outkey=str(i), selection=[0, 2], byres=True
+        )
+        for i in range(2)
+    }
+    received = []
+    from nearl import commands
+
+    original = commands.host_actions.query_observers
+    observed = []
+
+    def spy(*args):
+        observed.append(args[5].shape[0])
+        return original(*args)
+
+    monkeypatch.setattr(commands.host_actions, "query_observers", spy)
+    _pipeline(channels, threads=threads).run()
+    assert observed and set(observed) == {2}
+    expected = [_reference("expanded", *sample) for sample in _samples(("a", "b"))]
+
+    def signature(pair):
+        return tuple(a.tobytes() for a in pair)
+
+    for offset in range(2):
+        assert sorted(map(signature, received[offset::2])) == sorted(
+            map(signature, expected)
+        )
+
+    def fail(*args):
+        raise RuntimeError("plugin query override")
+
+    monkeypatch.setattr(Descriptor, "query", fail)
+    with pytest.raises(RuntimeError, match="plugin query override"):
+        _pipeline(channels, threads=threads).run()
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("focused", [False, True])
+def test_plugin_operator_pipeline(monkeypatch, threads, focused):
+    from nearl.backends import FeatureCapabilities, backends
+    from nearl.io import MemoryWriter
+
+    monkeypatch.setattr(backends, "_operators", {})
+
+    @FeatureCapabilities("cpu", "test.weights")
+    class Descriptor(Feature):
+        def query(self, top, frames, focus):
+            return (int(self.outkey), top.atoms[0].atomic_number)
+
+        def run(self, *args):
+            pytest.fail("operator should handle this sample")
+
+    @backends.register("cpu", "test.weights", min_channels=2, max_channels=2)
+    def compute(batch):
+        return [z + i for _, (i, z) in batch]
+
+    writer = MemoryWriter(batch_size=3)
+    channels = {str(i): Descriptor(outkey=str(i)) for i in range(2)}
+    engine = _pipeline(channels, threads=threads, writer=writer)
+    if not focused:
+        engine.FOCALPOINTS_PROTOTYPE = None
+    engine.run()
+    copies = 4 if focused else 2
+    assert sorted(writer["0"]) == [6] * copies + [8] * copies
+    np.testing.assert_array_equal(writer["0"] + 1, writer["1"])
+
+
+def test_shared_plugin_respects_cooperative_query(monkeypatch):
+    from nearl._shared import query_window
+    from nearl.backends import FeatureCapabilities
+    from nearl.features import DynamicFeature
+
+    class Mixin(DynamicFeature):
+        pass
+
+    @FeatureCapabilities(shared_query=True)
+    class Descriptor(DensityFlow, Mixin):
+        pass
+
+    def custom(self, *args):
+        raise RuntimeError("cooperative query")
+
+    monkeypatch.setattr(Mixin, "query", custom, raising=False)
+    with pytest.raises(TypeError, match="dynamic query"):
+        FeatureCapabilities(shared_query=True)(type("Other", (DensityFlow, Mixin), {}))
+
+    traj = _Trajectory("a", "a")
+    channels = [
+        Descriptor(weight_type="atomic_number", outkey=str(i)) for i in range(2)
+    ]
+    _pipeline(dict(enumerate(channels)))
+    for feature in channels:
+        feature.cache(traj)
+    with pytest.raises(RuntimeError, match="cooperative query"):
+        list(next(query_window(channels, traj.top, traj.xyz, FOCI)))
+
+
+def test_plugin_import_under_query_instrumentation(monkeypatch):
+    from nearl._shared import query_window
+    from nearl.backends import FeatureCapabilities
+
+    def patched(*args):
+        raise RuntimeError("instrumented")
+
+    monkeypatch.setattr(DensityFlow, "query", patched)
+
+    @FeatureCapabilities(shared_query=True)
+    class Descriptor(DensityFlow):
+        pass
+
+    traj = _Trajectory("a", "a")
+    with pytest.raises(RuntimeError, match="instrumented"):
+        list(next(query_window([Descriptor(), Descriptor()], traj.top, traj.xyz, FOCI)))
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_shared_plugin_ignores_initial_mask_without_selection(reverse):
+    from nearl._shared import query_window
+    from nearl.backends import FeatureCapabilities
+
+    @FeatureCapabilities(shared_query=True)
+    class Descriptor(DensityFlow):
+        def cache(self, traj):
+            super().cache(traj)
+            self.selected = self.atomic_numbers > 6
+
+    traj = _Trajectory("a", "a")
+    channels = [
+        Descriptor(weight_type="atomic_number", outkey="plugin"),
+        _channels()["element"],
+    ]
+    if reverse:
+        channels.reverse()
+    _pipeline(dict(enumerate(channels)))
+    for f in channels:
+        f.cache(traj)
+    row = next(query_window(channels, traj.top, traj.xyz[:3], FOCI))
+    expected = _reference("element", "a", traj.xyz[:3], FOCI[0])
+    for coords, weights in row:
+        np.testing.assert_array_equal(coords, expected[0])
+        np.testing.assert_array_equal(weights, expected[1])
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("focused", [False, True])
+def test_operator_checks_producer_query(monkeypatch, threads, focused):
+    from nearl.backends import FeatureCapabilities, backends
+    from nearl.io import MemoryWriter
+
+    monkeypatch.setattr(backends, "_operators", {})
+
+    @FeatureCapabilities("cpu", "test.clone")
+    class Descriptor(Feature):
+        def cache(self, traj):
+            if self.outkey == "modified":
+                self.query = lambda *args: (np.array([1, 2]),)
+
+        def query(self, *args):
+            return (np.array([1]),)
+
+        def run(self, values):
+            return values.sum()
+
+    @backends.register("cpu", "test.clone", max_channels=2)
+    def compute(batch):
+        # The original query guarantees exactly one element.
+        return [v[0] for _, (v,) in batch]
+
+    writer = MemoryWriter(batch_size=3)
+    channels = {k: Descriptor(outkey=k) for k in ("plain", "modified")}
+    engine = _pipeline(channels, threads=threads, writer=writer)
+    if not focused:
+        engine.FOCALPOINTS_PROTOTYPE = None
+    engine.run()
+    np.testing.assert_array_equal(writer["modified"], 3)
+    np.testing.assert_array_equal(writer["plain"], 1)
+
+
+@pytest.mark.parametrize(
+    "labels", [["1", "01", "2", "02", "3"], ["A:1", "B:1", "C", "D", "E"]]
+)
+def test_shared_plugin_preserves_residue_identifiers(labels):
+    from nearl._shared import query_window
+    from nearl.backends import FeatureCapabilities
+
+    @FeatureCapabilities(shared_query=True)
+    class Descriptor(DensityFlow):
+        def cache(self, traj):
+            super().cache(traj)
+            self.resids = np.array(labels)
+
+    traj = _Trajectory("a", "a")
+    channels = [
+        Descriptor(weight_type="atomic_number", byres=True, outkey=str(i))
+        for i in range(2)
+    ]
+    _pipeline(dict(enumerate(channels)))
+    for f in channels:
+        f.cache(traj)
+    row = next(query_window(channels, traj.top, traj.xyz[:1], FOCI))
+    for coords, weights in row:
+        np.testing.assert_array_equal(weights, [6, 7, 16])
+        assert coords.shape == (1, 3, 3)

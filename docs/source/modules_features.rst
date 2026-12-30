@@ -74,7 +74,7 @@ registrations raise ValueError. Existing instances still work directly.
 For a private namespace use FeatureRegistry from nearl.plugins, decorate with
 its register method and pass instances returned by its create method to the engine.
 
-Registration does not enable native batching for custom classes. The ordinary
+Constructor registration alone does not enable native batching for custom classes. The ordinary
 cache, query, run and dump hooks apply. With multiple producers, keep mutable
 trajectory state private to each feature clone and pass all inputs needed by
 the consumer through the query result. Register classes before starting workers.
@@ -92,3 +92,60 @@ unchanged. Custom queries retain the ordinary lazy path for the whole window.
 
 Run benchmarks/multichannel.py with --pipeline --mixed --float64 to measure
 seven density channels followed by a cumulative-weight observer.
+
+Opting into ordered execution
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A feature class can explicitly delegate its computation to a registered
+operator. Use the same backend and operation names on both sides. Register
+operators before starting the engine. A missing operator leaves the ordinary
+``run`` path available, including on CPU-only installations.
+
+.. code-block:: python
+
+    import numpy as np
+    from nearl.backends import FeatureCapabilities, backends
+    from nearl.features import DynamicFeature
+    from nearl.plugins import register_feature
+
+    @register_feature("example.total")
+    @FeatureCapabilities("cpu", "example.total", shared_query=True)
+    class Total(DynamicFeature):
+        def __init__(self, **options):
+            options.setdefault("outshape", (None,))
+            super().__init__(**options)
+
+        def run(self, coords, weights):
+            return np.sum(weights, dtype=np.float64)
+
+    @backends.register("cpu", "example.total", min_channels=2, max_channels=8)
+    def totals(batch):
+        return [feature.run(*args) for feature, args in batch]
+
+This example illustrates the contract with a reference implementation. The
+consumer calls the operator once with a tuple of ordered ``(feature, args)``
+pairs. Return an owned sequence or array with one result per channel. Finish
+using borrowed inputs before returning. Do not retain or modify feature
+state, read producer caches or reuse output storage while a writer owns it.
+Use the query arguments for sample data. An optional ``compatible(batch)``
+predicate runs on the consumer. False falls back to individual calls.
+Exceptions propagate without retry. Operators must be equivalent to ``run``.
+
+Both channel limits default to one. Single-channel operators run separately.
+For larger limits only adjacent runs of the same operator within the inclusive
+limits are grouped. An oversized run falls back intact. Opting in to grouping
+allows those queries to be collected together. Unrelated features stay in
+order. DLPack output uses the ordinary per-feature path for custom classes.
+
+Capabilities apply only to the decorated class. Subclasses must opt in again.
+Changing query or run methods, including inherited implementations reached
+through super(), disables the registered operator. Producer-specific query
+overrides also disable it for that batch. Shared queries
+are independent of operator registration. Use ``@FeatureCapabilities(shared_query=True)``
+only on a dynamic feature inheriting an unmodified built-in query. All features
+in the window must qualify. Geometry, selection, residue expansion and atom
+limits still have to match within a group. Use one-dimensional integer residue
+IDs safely convertible to NumPy intp and boolean selection masks. Other
+representations, including string residue labels, use the reference query. Custom consumers receive private
+writable coordinates. The existing shared query and density environment
+switches retain their meanings.
