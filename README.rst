@@ -4,10 +4,13 @@ Nearl
 |pythonver| |license| |rtdlink|
 
 
-`Nearl <https://github.com/miemiemmmm/Nearl>`_ converts molecular structures
-and trajectories into 3D feature grids for machine learning. Center a grid
-on a binding site, choose which atoms contribute and compare snapshots
-with changes over a time window.
+`Nearl <https://github.com/miemiemmmm/Nearl>`_ is a Python framework that converts
+molecular structures and molecular dynamics trajectories into 3D feature
+grids for machine learning. Nearl can combine static and dynamic
+features as channels on the same grid. For example, one channel can map
+the distribution of atomic mass in a binding pocket from a single snapshot.
+Another can record the fraction of frames in which at least one protein
+atom lies within a specified radius of each grid point.
 
 Feature Representations
 -----------------------
