@@ -1,7 +1,7 @@
 .. _ref_quick_start:
 
-Start your first featurization
-==============================
+Quick Start
+===========
 
 Build eight channels around a ligand and inspect their HDF5 datasets.
 This example needs a CUDA build, a visible GPU and Open Babel for aromaticity.

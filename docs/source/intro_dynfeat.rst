@@ -1,6 +1,6 @@
 .. _ref_dynamic_features:
 
-Dynamic features
+Dynamic Features
 ================
 
 A static feature such as :class:`Mass <nearl.features.Mass>` or

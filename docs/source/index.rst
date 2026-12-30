@@ -3,7 +3,7 @@ Nearl
 
 .. include:: ../../README.rst
    :start-after: |pythonver| |license| |rtdlink|
-   :end-before: Getting started
+   :end-before: Feature Representations
 
 Choose a first run
 ------------------
