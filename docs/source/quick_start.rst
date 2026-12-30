@@ -5,7 +5,8 @@ Start your first featurization
 
 Build eight channels around a ligand and inspect their HDF5 datasets.
 This example needs a CUDA build, a visible GPU and Open Babel for aromaticity.
-For a CPU example, try :doc:`tutorial1`. For an offline loader, try :doc:`tutorial2`.
+For a first CPU grid try :doc:`tutorial6`. For a CPU contact vector see
+:doc:`tutorial1`. For an offline loader see :doc:`tutorial2`.
 
 :download:`Download quick_start.py <_static/quick_start.py>` and run it with
 ``python quick_start.py``. The first run uses ``wget`` and ``tar`` to retrieve
@@ -116,3 +117,30 @@ the last unused frame is expected. The axes are sample, x, y and z.
 
 Use the printed file path in :doc:`intro_visual`. Move the output out of
 the temporary directory before keeping it for training.
+
+Use your own files
+------------------
+
+For an ordinary trajectory and matching topology, replace the example
+loader. Supply the coordinate file first. Check that atom order agrees
+between files and that the ligand is whole under periodic imaging.
+
+.. code-block:: python
+
+   from nearl.io import TrajectoryLoader
+
+   loader = TrajectoryLoader([("traj.nc", "top.pdb")], mask="!:T3P")
+   traj = loader[0]
+   print(traj.n_frames, sorted({r.name for r in traj.top.residues}))
+   ligand = traj.top.select(":LIG")
+   assert len(ligand) > 0 and traj.n_frames >= 10
+
+Adapt the `Amber masks <https://amberhub.chpc.utah.edu/atom-mask-selection-syntax/>`_
+in the loader, focus and channels together. Replace the expected ten
+rows with the number of complete windows times the number of centers,
+summed over trajectories. The aromaticity comparison is specific to the
+example ligand and pocket. Use :doc:`tutorial2` for custom file formats.
+
+This walkthrough uses ``outfile`` so the visualization tools can read
+the grid parameters. For new aligned datasets, see ``HDF5Writer`` in
+:doc:`modules_featurizer`.

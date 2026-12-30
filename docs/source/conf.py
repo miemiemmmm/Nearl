@@ -14,6 +14,7 @@
 import importlib.util
 import os
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.abspath("."))
 sys.path.insert(0, os.path.abspath("../../nearl"))
@@ -23,7 +24,14 @@ sys.path.insert(0, os.path.abspath("../.."))
 
 # -- Project information -----------------------------------------------------
 
+import nearl
+
 project = "Nearl"
+version = release = nearl.__version__
+# The guides embed the source. EPUB readers cannot open Python attachments.
+epub_exclude_files = [
+    f"_static/{path.name}" for path in Path(__file__).parent.glob("_static/*.py")
+]
 copyright = "2024, Yang Zhang"
 author = "Yang Zhang"
 

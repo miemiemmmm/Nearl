@@ -15,6 +15,8 @@ from an external annotation after checking they refer to the topology
 **after** any filtering. Use a nonempty list of zero-based positions for each
 key. PDB atom serial numbers can differ from these positions.
 
+Run ``python tutorial4_json_focus.py`` after downloading the script below.
+
 .. literalinclude:: _static/tutorial4_json_focus.py
    :language: python
 

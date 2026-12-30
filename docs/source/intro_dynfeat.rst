@@ -220,7 +220,7 @@ The following weights use topology information or a constant.
   * - ``electronegativity``
     - Pauling electronegativity
   * - ``hydrophobicity``
-    - Absolute electronegativity difference from carbon, used as a hydrophobicity proxy
+    - Absolute electronegativity difference from carbon. Carbon gives zero and oxygen gives 0.89. A high value does not imply a hydrophobic site.
   * - ``uniformed``
     - A constant for every atom, ``1`` by default (pass ``manual_weight`` to change it)
   * - ``heavy_atom``

@@ -32,6 +32,8 @@ two frames, the centers come from frames 0 and 2. The moving ligand starts at
 x = 1 Å and reaches x = 3 Å at the second window. The absolute case requests
 both positions in each window.
 
+Run ``python tutorial3_focus.py`` after downloading the script below.
+
 .. literalinclude:: _static/tutorial3_focus.py
    :language: python
 

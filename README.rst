@@ -27,7 +27,9 @@ Getting started
 
 Read the `installation guide <https://nearl.readthedocs.io/en/latest/installation.html>`_
 for CPU and CUDA builds. The CPU build supports host processing and
-custom CPU features. The following example requires a CUDA build and GPU.
+custom CPU features. For an offline CPU example, follow the
+`batch PDB tutorial <https://nearl.readthedocs.io/en/latest/tutorial6.html>`_.
+The following example requires a CUDA build and GPU.
 It downloads the example archive (about 26 MB) on first use with
 ``wget`` and extracts it with ``tar``. Use a trusted directory because
 the loader imports the archive's Python index.
@@ -65,6 +67,8 @@ per axis span a 16 Å box at 0.5 Å spacing. For larger trajectories, use
 `multi-channel walkthrough <https://nearl.readthedocs.io/en/latest/quick_start.html>`_
 and `writer guide <https://nearl.readthedocs.io/en/latest/modules_featurizer.html>`_.
 
+.. begin-citation
+
 Citation
 --------
 
@@ -91,6 +95,8 @@ If Nearl contributes to your work, please cite the following article:
     month = may
   }
 
+
+.. end-citation
 
 License
 -------
