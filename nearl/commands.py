@@ -357,8 +357,11 @@ def frame_voxelize_dlpack(coords, weights, grid_dims, spacing, cutoff, sigma, ou
 
     Examples
     --------
+    >>> import numpy as np
     >>> import torch
     >>> from nearl import commands
+    >>> coords = np.array([[8, 8, 8]], dtype=np.float32)
+    >>> weights = np.ones(1, dtype=np.float32)
     >>> grid = commands.frame_voxelize_dlpack(coords, weights, (32, 32, 32), 0.5, 5, 2)
     >>> tensor = torch.from_dlpack(grid)          # zero-copy
     """
@@ -437,11 +440,18 @@ def density_flow_dlpack(
 
     Examples
     --------
-    Write a batch without allocating anything per sample:
+    Write the mean grids of two short trajectories into a preallocated batch.
+    The flat weights contain one value per frame and atom.
 
-    >>> batch = torch.empty((n, 32, 32, 32), dtype=torch.float32, device="cuda")
+    >>> import numpy as np
+    >>> import torch
+    >>> from nearl import commands
+    >>> trajectories = np.full((2, 3, 1, 3), 8, dtype=np.float32)
+    >>> trajectories[1, :, 0, 0] = [7, 8, 9]
+    >>> weights = np.ones(3, dtype=np.float32)
+    >>> batch = torch.empty((2, 32, 32, 32), dtype=torch.float32, device="cuda")
     >>> for i, traj in enumerate(trajectories):
-    ...     commands.density_flow_dlpack(
+    ...     _ = commands.density_flow_dlpack(
     ...         traj, weights, (32, 32, 32), 0.5, 5, 2, 1, out=batch[i]
     ...     )
     """
@@ -463,6 +473,13 @@ def density_flow_dlpack(
 
 
 def discretize_coord(coords, weights, grid_dims, spacing):
+    """Sum atom weights into CPU bins using ``floor(coords / spacing)``.
+
+    Supply local coordinates of shape ``(atoms, 3)`` relative to the lower
+    bin edges and one weight per atom. Out-of-grid indices are discarded.
+    Add half a spacing to sample-centered query coordinates to bin by
+    nearest sample. The returned float32 grid has shape ``grid_dims``.
+    """
     if coords.dtype != np.float32:
         coords = coords.astype(np.float32)
     if weights.dtype != np.float32:

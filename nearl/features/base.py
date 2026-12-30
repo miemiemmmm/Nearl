@@ -486,27 +486,29 @@ class Feature:
     @annotate("Feature.query", category="query")
     def query(self, topology, frame_coords, focal_point):
         """
-        Base function to query the coordinates within the the bounding box near the focal point and translate the coordinates to the center of the box
+        Crop a single frame and return the atom mask and translated coordinates.
 
         Parameters
         ----------
         topology : pytraj.Topology
           The topology object
         frame_coords : np.ndarray
-          The coordinates of the atoms
+          One frame with shape ``(atoms, 3)``. Select a frame before calling
+          this base method from a custom window query.
         focal_point : np.ndarray
-          The focal points parsed from the your registered points see the featurizer object
+          One center with shape ``(3,)`` in the input coordinate system.
 
         Returns
         -------
         final_mask : np.ndarray
-          The boolean mask of the atoms within the bounding box; shape=(n_atoms,)
+          Boolean mask of shape ``(atoms,)`` in topology order.
         final_coords : np.ndarray
-          The coordinates within the bounding box; shape=(queried_n_atoms, 3)
+          Translated coordinates of shape ``(selected_atoms, 3)``.
 
         Notes
         -----
-        The frame coordinates are explicitly tranlated to match the focued part to the center of the box.
+        Static atomic subclasses use this mask to select property weights.
+        Their queries return coordinates and weights to the consumer.
         """
         assert focal_point.shape.__len__() == 1, (
             f"The focal point should be a 1D array with length 3, rather than the given {focal_point.shape}"

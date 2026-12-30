@@ -205,12 +205,11 @@ class Featurizer:
 
     Notes
     -----
-    Required parameters:
-
-    - **dimensions**: the dimensions of the 3D grid
-    - lengths: the lengths of the 3D grid (optional)
-    - spacing: the spacing of the 3D grid (optional)
-    - time_window: the time window for the trajectory (default is 1), Simple integer.
+    Grid features need ``dimensions`` and either ``lengths`` or ``spacing``.
+    Non-grid features and focus inspection can omit these. The default
+    ``time_window`` is one frame. Set ``producer_threads=1`` to keep loader
+    order (default 2). Set ``device_context=False`` to skip eager CUDA
+    context initialization for a CPU workflow.
 
     The following are optional parameters for features.
     If the initialization of the feature did not explicitly define the following parameters, the following parameters will be inherited from the featurizer:
@@ -353,8 +352,8 @@ class Featurizer:
         """
         Bring up the persistent GPU context that the CUDA commands share.
 
-        Failing is not fatal: without the compiled extension or a visible device
-        the commands allocate per call, which is what a CPU-only machine does.
+        Initialization failure leaves CPU workflows available. Built-in CUDA
+        commands still require the compiled extension and a visible GPU.
         """
         from . import commands
 
@@ -535,19 +534,23 @@ class Featurizer:
 
         Parameters
         ----------
-        focus : list_like
-          The focal points to process
+        focus : list, numpy.ndarray or path
+          Site definitions in the format specified below.
         format : str
-          The format of the focal points
+          One of ``mask``, ``index``, ``absolute`` or ``json``.
 
         Notes
         -----
-        The following 4 formats of focuses are supported:
-
-        - **mask**: provide a selection of atoms (`Amber's selection convention <https://amberhub.chpc.utah.edu/atom-mask-selection-syntax/>`_)
-        - **index**: provide a list of atom indices (int)
-        - **absolute**: provide a list of 3D coordina tes
-        - **json**: provide a json file containing the indexes of the atoms for each trajectory (the key for each trajectory should match the ``feat.identity`` attribute)
+        - **mask** takes a list of
+          `Amber masks <https://amberhub.chpc.utah.edu/atom-mask-selection-syntax/>`_,
+          for example ``[":LIG"]``. Each mask defines one center.
+        - **index** takes a list of nonempty groups of zero-based atom indices.
+          Use ``[[0, 1]]`` for a single center or ``[[0], [1]]`` for two.
+          A flat list can silently produce incorrect coordinates.
+        - **absolute** requires a NumPy array of shape ``(centers, 3)``,
+          for example ``np.array([[1, 0, 0]], dtype=np.float32)``.
+        - **json** takes a file path. Map ``nearl.utils.get_pdbcode(traj.identity)``
+          to a nonempty list of zero-based indices for each loaded trajectory.
 
         """
         if format == "mask":

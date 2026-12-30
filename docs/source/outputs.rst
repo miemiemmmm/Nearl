@@ -3,7 +3,8 @@ Choose an output path
 
 Choose the destination before building the featurizer. Pass ``writer=``
 as a separate keyword and omit ``outfile`` when using a batch writer.
-Give each channel a unique nonempty ``outkey`` and a fixed result shape.
+For a new saved dataset start with ``HDF5Writer``. For online training,
+start with ``iter_batches()``. Give each channel a unique nonempty ``outkey`` and a fixed result shape.
 
 .. list-table::
    :header-rows: 1
@@ -73,3 +74,19 @@ For eight float32 channels the grid output alone is 1 MiB per sample at
 batch and account for queued batches, input coordinates, kernel scratch
 and model activations separately. See :ref:`cuda-batches` for device
 selection and fallback copies.
+
+Writer reference
+----------------
+
+.. autoclass:: nearl.io.HDF5Writer
+
+.. autoclass:: nearl.io.MemoryWriter
+
+.. autoclass:: nearl.io.DLPackWriter
+
+.. autoclass:: nearl.io.BaseWriter
+   :members:
+
+.. autoclass:: nearl.io.ResultBatch
+
+.. autofunction:: nearl.io.readdata

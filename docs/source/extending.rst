@@ -22,6 +22,18 @@ the resulting HDF5 datasets. Two frames with two nonzero weights each
 give 4 for the full selection and 2 for the first atom. A second focus
 outside the structure gives 0 for both. No GPU is required.
 
+In your own package use the same four-file layout. Keep the module name
+in the entry point, the extension name in the build and the Python imports
+consistent.
+
+.. code-block:: text
+
+   examples/native_feature/
+       pyproject.toml           package metadata and discovery
+       setup.py                 extension build
+       nearl_example_count.py   feature, reference and adapter
+       count.cpp                compiled operator
+
 Define the Python behavior first
 --------------------------------
 
@@ -60,7 +72,9 @@ Distribute and discover
 
 .. literalinclude:: ../../examples/native_feature/pyproject.toml
    :language: toml
-   :start-at: [project.entry-points
+
+.. literalinclude:: ../../examples/native_feature/setup.py
+   :language: python
 
 The entry point names the class directly. For local definitions use
 :ref:`feature-registration`. For installed packages call
