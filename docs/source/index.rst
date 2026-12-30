@@ -5,20 +5,6 @@ Nearl
    :start-after: |pythonver| |license| |rtdlink|
    :end-before: Feature Representations
 
-Example workflows
------------------
-
-Follow the :doc:`installation` guide for the source revision used in
-this documentation. Development builds may report the previous release number.
-
-* **CPU (locally generated data)** — :doc:`tutorial6` creates two PDB files
-  and verifies the positions of two mass peaks in the HDF5 output.
-* **CUDA (example trajectory)** — :doc:`quick_start` computes eight channels
-  and checks the output for ten time windows. See :doc:`modules_featurizer`
-  for instructions on streaming batches instead of writing a file.
-* **Training (synthetic grids)** — :doc:`tutorial5` tests a PyTorch training
-  loop on the CPU without trajectory files.
-
 .. toctree::
    :maxdepth: 2
    :caption: Get started
