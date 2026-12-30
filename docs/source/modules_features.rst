@@ -176,8 +176,9 @@ not scan packages at import time or when an unknown feature name is requested.
 
 Use ``FeatureRegistry().discover()`` for a separate constructor namespace.
 Names are returned in sorted order. Repeated discovery of the same classes
-is supported. Duplicate entry point names and conflicting class mappings
-raise ValueError. Class mappings are staged before publication. Python module
+is supported. Repeated entries with identical names and targets load once.
+A name with competing targets raises ValueError before imports. Conflicting
+class mappings also raise ValueError. Class mappings are staged before publication. Python module
 imports and their side effects, including operator registration, cannot be
 rolled back. A package using entry points need not call ``register_feature``.
 

@@ -39,18 +39,15 @@ class FeatureRegistry:
         if hasattr(catalog, "select"):
             entries = catalog.select(group="nearl.features")
         else:  # Python 3.9
-            # A source tree and its installed wheel can both be visible.
-            # Coalesce only identical targets, never competing implementations.
-            entries = {
-                (point.name, point.value): point
-                for point in catalog.get("nearl.features", ())
-            }.values()
+            entries = catalog.get("nearl.features", ())
 
+        # A source tree and its installed wheel can both be visible. Use the
+        # same rule for all metadata APIs, before executing any plugin code.
         points = {}
         for entry in entries:
-            if entry.name in points:
+            previous = points.setdefault(entry.name, entry)
+            if previous.value != entry.value:
                 raise ValueError(f"Duplicate feature entry point: {entry.name}")
-            points[entry.name] = entry
 
         # Validate all classes before publishing any discovered mapping.
         # Imports can have side effects, so check against the live names after loading.

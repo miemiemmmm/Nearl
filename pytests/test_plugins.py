@@ -65,6 +65,7 @@ def test_discovery_is_explicit_and_idempotent(monkeypatch):
 
     class Point:
         name = "example.mass"
+        value = "demo:Mass"
 
         def load(self):
             calls.append(self.name)
@@ -87,7 +88,18 @@ def test_discovery_is_explicit_and_idempotent(monkeypatch):
         FeatureSpec("example.mass").resolve()
 
 
-def test_discovery_rejects_conflicts_before_loading(monkeypatch):
+def _catalog(points, modern):
+    from types import SimpleNamespace
+
+    if modern:
+        return SimpleNamespace(
+            select=lambda *, group: points if group == "nearl.features" else []
+        )
+    return {"nearl.features": points}
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_discovery_rejects_conflicts_before_loading(monkeypatch, modern):
     from importlib import metadata
     from types import SimpleNamespace
 
@@ -97,7 +109,7 @@ def test_discovery_rejects_conflicts_before_loading(monkeypatch):
     point = SimpleNamespace(name="duplicate", value="demo:First", load=load)
     other = SimpleNamespace(name="duplicate", value="demo:Second", load=load)
     monkeypatch.setattr(
-        metadata, "entry_points", lambda: {"nearl.features": [point, other]}
+        metadata, "entry_points", lambda: _catalog([point, other], modern)
     )
     with pytest.raises(ValueError, match="duplicate"):
         FeatureRegistry().discover()
@@ -119,13 +131,20 @@ def test_failed_discovery_does_not_publish_partial_classes(monkeypatch):
         registry.resolve("first")
 
 
-def test_legacy_discovery_repeated_metadata(monkeypatch):
+@pytest.mark.parametrize("modern", [True, False])
+def test_discovery_repeated_metadata(monkeypatch, modern):
     from importlib import metadata
     from types import SimpleNamespace
 
+    loads = []
+
+    def load():
+        loads.append("mass")
+        return features.Mass
+
     points = [
-        SimpleNamespace(name="mass", value="demo:Mass", load=lambda: features.Mass)
-        for _ in range(2)
+        SimpleNamespace(name="mass", value="demo:Mass", load=load) for _ in range(2)
     ]
-    monkeypatch.setattr(metadata, "entry_points", lambda: {"nearl.features": points})
+    monkeypatch.setattr(metadata, "entry_points", lambda: _catalog(points, modern))
     assert FeatureRegistry().discover() == ("mass",)
+    assert loads == ["mass"]
