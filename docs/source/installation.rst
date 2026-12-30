@@ -17,5 +17,5 @@ same Python package and compile the C++ host extension.
    install_steps
    install_valid
 
-Upgrading from a previous installation? Read :doc:`migration` before
-reusing cached features.
+Before reusing cached grids, check the :doc:`changelog` for changes to
+non-cubic grids and long time windows.

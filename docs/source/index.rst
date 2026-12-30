@@ -15,16 +15,21 @@ Welcome to Nearl's documentation!
    .. install_valid
 
 .. toctree::
-   :maxdepth: 2
-   :caption: Get started
+   :maxdepth: 1
+   :caption: Getting Started
 
+   introduction
    installation
-   migration
-   troubleshooting
    quick_start
-   intro_visual
-   science
+   troubleshooting
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Scientific Concepts
+
+   representations
    intro_dynfeat
+   science
 
 .. TODO: Add back this section after the publication of the paper
 .. tutorial3
@@ -51,6 +56,12 @@ Welcome to Nearl's documentation!
    modules_commands
    modules_nearl
 
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Release Notes
+
+   changelog
 
 Indices and tables
 ==================

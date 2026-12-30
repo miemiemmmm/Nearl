@@ -13,6 +13,26 @@
 - Validate grid shapes, weights and kernel parameters before dispatch.
 - Reject unsupported observable and aggregation IDs with `ValueError` before CUDA work
   or access to a caller-provided DLPack output.
+- Recompute `DensityFlow` and `MarchingObservers` windows longer than 512
+  frames, including on cubic grids. Version 0.1.0 could reduce only the first
+  512 frames. The full window now contributes up to 65,535 frames, subject
+  to memory and indexing limits.
+
+### Comparing results with 0.1.0
+
+Regenerate non-cubic grids from coordinates. Reshaping cached arrays cannot
+recover the corrected sampling. For cubic grids, check boundary clipping,
+cutoff comparisons and automatic translation before combining datasets.
+
+Keep the same topology, frame range, selections, focus points, channel order,
+grid settings and charge source. Write to a fresh file with `producer_threads=1`
+to preserve row order. Parallel producers can reorder rows, and HDF5 output
+does not automatically store sample identifiers. For in-memory batches, match
+`trajectory_ids`, `frame_indices` and `observer_indices` against a known order.
+
+To isolate acceleration effects, repeat the comparison with
+`NEARL_SHARED_QUERY=0`, `NEARL_BATCH_DENSITY=0`, `NEARL_NATIVE_CHEM=0`
+and `NEARL_QUERY_THREADS=1`. The corrected grid definitions still apply.
 
 ## 0.1.0 — 2026-09-04
 
