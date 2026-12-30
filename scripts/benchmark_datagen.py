@@ -206,9 +206,9 @@ def commandline_interface(args, outputdim):
 if __name__ == "__main__":
     """
   Examples: 
-    python /MieT5/Nearl/scripts/benchmark_datagen.py -f /MieT5/trajlist.txt -t 1 -c 8 -s 20 --force 1
-    python /MieT5/Nearl/scripts/benchmark_datagen.py -f /MieT5/trajlist.txt -t 2 -c 8 -s 20 --force 1
-    python /MieT5/Nearl/scripts/benchmark_datagen.py -f /MieT5/trajlist.txt -t 3 -c 8 -s 20 --force 1
+    python scripts/benchmark_datagen.py -f trajlist.txt -t 1 -c 8 -s 20 --force 1
+    python scripts/benchmark_datagen.py -f trajlist.txt -t 2 -c 8 -s 20 --force 1
+    python scripts/benchmark_datagen.py -f trajlist.txt -t 3 -c 8 -s 20 --force 1
   """
     nearl.update_config(verbose=False, debug=False)
 

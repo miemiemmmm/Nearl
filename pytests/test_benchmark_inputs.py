@@ -121,3 +121,35 @@ def test_report_records_query_threads(monkeypatch, tmp_path):
     finally:
         logger.setLevel(previous)
     assert json.loads(output.read_text())["env"]["NEARL_QUERY_THREADS"] == "4"
+
+
+def test_dataset_benchmark_external_labels(tmp_path, monkeypatch, capsys):
+    """Only indexed inputs need an affinity table, resolved before any output."""
+    import sys
+
+    script = Path(__file__).parents[1] / "scripts/benchmark_dataset.py"
+    parse = runpy.run_path(str(script))["parser"]
+    monkeypatch.chdir(tmp_path)
+    base = [str(script), "-f", "inputs.txt", "-o", ".", "-t", "pdf"]
+    monkeypatch.setattr(sys, "argv", [*base, "--trajlist_format", "paired"])
+    assert parse().trajlist_format == "paired"
+
+    indexed = [*base, "-m", "database"]
+    for extra in ([], ["--baseline_map", "missing.csv"]):
+        monkeypatch.setattr(sys, "argv", [*indexed, *extra])
+        with pytest.raises(SystemExit) as exc:
+            parse()
+        assert exc.value.code == 2
+        assert "--baseline_map" in capsys.readouterr().err
+
+    table = tmp_path / "labels.csv"
+    table.write_text("pdbcode,pK\n1abc,6.0\n")
+    monkeypatch.setattr(sys, "argv", [*indexed, "--baseline_map", str(table)])
+    assert parse().baseline_map == str(table)
+
+    # A user-provided copy at the old relative path still works.
+    legacy = Path("data/PDBBind_general_v2020.csv")
+    legacy.parent.mkdir()
+    table.rename(legacy)
+    monkeypatch.setattr(sys, "argv", indexed)
+    assert Path(parse().baseline_map) == legacy
