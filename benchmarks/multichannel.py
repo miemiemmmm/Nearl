@@ -9,7 +9,7 @@ writer thread before each dump. The HDF5 readback runs outside timing.
 Filesystem caches are not flushed. Inputs retain
 their original dtype by default. Also run --float64 to model pytraj's native
 coordinate buffers without implicit casts in the query. On revisions with
-shared queries, set NEARL_SHARED_QUERY=1 to opt in for both modes. Examples:
+shared queries, set NEARL_SHARED_QUERY=0 to opt out for both modes. Examples:
 
     python benchmarks/multichannel.py --channels 8 --output host.json
     python benchmarks/multichannel.py --dusk /path/to/system --pipeline
@@ -113,9 +113,13 @@ def load(dusk, limit, float64=False):
 
 
 def query(features, traj, centers):
-    if os.getenv("NEARL_SHARED_QUERY") == "1":
+    try:
         from nearl._shared import window_rows
-
+    except ModuleNotFoundError as exc:
+        # Keep the host probe usable on revisions predating shared queries.
+        if exc.name != "nearl._shared":
+            raise
+    else:
         for row in window_rows(features, traj.top, traj.xyz, centers):
             for _ in row:
                 pass  # Singletons may fall back to lazy generators.

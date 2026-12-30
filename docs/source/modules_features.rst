@@ -31,20 +31,19 @@ bindings. With development headers installed:
    make -C src chem_actions
    cp src/chem_actions.so nearl/
    python -c "import openbabel; from nearl import chem_actions; print(chem_actions.version)"
-   export NEARL_NATIVE_CHEM=1
 
 The build checks for bundled headers first, then the active Python prefix.
 It uses GNU nm to detect the C++ ABI of the selected library. For a custom
 location, set OPENBABEL_ROOT to the prefix matching the Python bindings.
 Rebuild when changing environments. The standard installation does not require Open Babel headers.
 
-With this switch, built-in feature sets can read pytraj topology columns
+With a compatible extension, built-in feature sets automatically read pytraj topology columns
 and build a private molecule in C++. The first label request computes
 aromaticity, ring membership, hybridization, donor and acceptor flags.
 The GIL remains held during Open Babel calls to serialize perception.
 No charge model is changed. Custom topologies, existing Python molecules,
 unsupported bindings and ordinary direct feature calls keep the Python path.
-Measure cold and warm caches separately before enabling this option.
+Set ``NEARL_NATIVE_CHEM=0`` to disable the extension.
 
 Feature plugins
 ~~~~~~~~~~~~~~~
@@ -83,7 +82,7 @@ the consumer through the query result. Register classes before starting workers.
 Mixed channel execution
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-With NEARL_SHARED_QUERY=1 and NEARL_BATCH_DENSITY=1 each producer plans
+By default each producer plans
 contiguous runs of four to eight built-in DensityFlow channels. A run must
 share coordinates and match the existing grid, aggregation, hook and memory
 checks. For example, four compatible densities, a MarchingObservers channel

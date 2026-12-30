@@ -1,27 +1,26 @@
-"""Experimental fixed-focus query batching for built-in dynamic channels.
-
-With NEARL_SHARED_QUERY=1, set NEARL_QUERY_THREADS=1..8 per producer.
-The default is one. Budget producer_threads * NEARL_QUERY_THREADS cores.
-"""
+"""Fixed-focus query batching for compatible built-in dynamic channels."""
 
 import logging
 import math
 import os
 from contextlib import closing
-from types import ModuleType
+from types import BuiltinFunctionType, ModuleType
 
 import numpy as np
 
-from . import commands
+from . import commands, features
+from ._defaults import enabled
 from .features import _BUILTIN_QUERIES, _BUILTIN_RUNS
 from .profiling import nvtx_range
 
 
 def query_threads(producers=1):
     """Bound each producer's team by its share of the available CPUs."""
-    value = os.getenv("NEARL_QUERY_THREADS", "1")
+    value = os.getenv("NEARL_QUERY_THREADS", "auto")
+    if value == "auto":
+        value = "4"
     if value not in ("1", "2", "3", "4", "5", "6", "7", "8"):
-        raise ValueError("NEARL_QUERY_THREADS must be an integer from 1 to 8")
+        raise ValueError("NEARL_QUERY_THREADS must be auto or an integer from 1 to 8")
     if value == "1":
         return 1
     try:
@@ -34,11 +33,14 @@ def query_threads(producers=1):
 class QueryTeam:
     """Lazy native team owned by a single CPU producer."""
 
-    def __init__(self, limit):
-        self.limit = limit
+    def __init__(self, producers=1):
+        self.producers = producers
+        self.limit = None
         self.workers = None
 
     def get(self, tasks):
+        if self.limit is None:
+            self.limit = query_threads(self.producers)
         count = min(self.limit, tasks)
         if count <= 1:
             return None
@@ -53,6 +55,43 @@ class QueryTeam:
     def close(self):
         if self.workers is not None:
             self.workers.close()
+
+
+def _standard_crop():
+    # A user can replace host bindings even before importing this module.
+    if features.base.crop is not features.crop:
+        return False
+    for name in ("crop_mask", "batched_gather"):
+        fn = vars(commands.host_actions).get(name)
+        if not isinstance(fn, BuiltinFunctionType) or fn.__name__ != name:
+            return False
+    return True
+
+
+def _private_coordinates(feat):
+    cls = type(feat)
+    if cls not in _BUILTIN_RUNS:
+        return False
+    if (
+        "run" in vars(feat)
+        or cls.run is not _BUILTIN_RUNS[cls]
+        or getattr(feat._measure, "__func__", None) is not features._BUILTIN_MEASURE
+    ):
+        return True
+    if cls is features.DensityFlow:
+        name = "density_flow"
+    elif cls is features.MarchingObservers:
+        name = "marching_observer"
+    else:
+        name = "frame_voxelize"
+    if getattr(commands, name) is not getattr(commands, "_" + name.upper()):
+        return True
+    if isinstance(commands.all_actions, commands._MissingExtension):
+        return False
+    if not isinstance(commands.all_actions, ModuleType):
+        return True
+    bindings = vars(commands.all_actions)
+    return bindings.get(name) is not bindings.get("_native_" + name)
 
 
 def _groups(features, top):
@@ -92,7 +131,7 @@ def _groups(features, top):
 def query_window(features, top, frames, centers, *, consumers=None, team=None):
     """Yield one row per focus in registration order. Preserve lazy fallback."""
     if team is None:
-        with closing(QueryTeam(query_threads())) as local:
+        with closing(QueryTeam()) as local:
             yield from query_window(
                 features, top, frames, centers, consumers=consumers, team=local
             )
@@ -106,12 +145,7 @@ def query_window(features, top, frames, centers, *, consumers=None, team=None):
     # and give custom run methods private writable coordinates.
     if consumers is None:
         consumers = features
-    private = [
-        i
-        for i, feat in enumerate(consumers)
-        if type(feat) in _BUILTIN_RUNS
-        and ("run" in vars(feat) or type(feat).run is not _BUILTIN_RUNS[type(feat)])
-    ]
+    private = [i for i, feat in enumerate(consumers) if _private_coordinates(feat)]
     frames = np.ascontiguousarray(frames, dtype=np.float64)
     prepared = []
     for group in groups.values():
@@ -182,7 +216,14 @@ def _reference(features, top, frames, focus):
 
 
 def window_rows(features, top, frames, centers, *, consumers=None, team=None):
-    if os.getenv("NEARL_SHARED_QUERY") == "1":
+    if (
+        enabled("NEARL_SHARED_QUERY")
+        and len(features) > 1
+        and isinstance(commands.host_actions, ModuleType)
+        and _standard_crop()
+        and callable(vars(commands.host_actions).get("query_observers"))
+        and callable(vars(commands.host_actions).get("_QueryWorkers"))
+    ):
         yield from query_window(
             features, top, frames, centers, consumers=consumers, team=team
         )

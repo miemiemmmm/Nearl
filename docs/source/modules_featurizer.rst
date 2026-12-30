@@ -17,22 +17,34 @@ The shared ``DeviceContext`` retains device buffers, pinned input staging buffer
 and one pinned output buffer on its CUDA stream. Collection copies the completed
 output into ordinary NumPy memory, so result arrays do not retain CUDA-pinned memory.
 
-Native query workers (experimental)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Automatic execution
+~~~~~~~~~~~~~~~~~~~
 
-Set these environment variables before running a featurizer with compatible
-built-in dynamic channels and explicit focal points.
+By default, compatible built-in dynamic channels with explicit focal points
+share spatial queries. Nearl checks the effective selection, residue expansion,
+grid geometry and padding. Custom queries retain per-feature execution.
+Single-channel windows do not start helper threads.
+
+Set execution switches before running a featurizer. For each of
+``NEARL_SHARED_QUERY``, ``NEARL_BATCH_DENSITY`` and ``NEARL_NATIVE_CHEM``,
+an unset variable, ``auto`` or ``1`` allows the guarded fast path.
+Set ``0`` to disable it. Disabling shared queries also prevents density
+batching. To reproduce the earlier defaults:
 
 .. code-block:: bash
 
-   export NEARL_SHARED_QUERY=1
-   export NEARL_QUERY_THREADS=4
+   export NEARL_SHARED_QUERY=0
+   export NEARL_BATCH_DENSITY=0
+   export NEARL_NATIVE_CHEM=0
+   export NEARL_QUERY_THREADS=1
 
-The default is one thread per CPU producer. Values from 1 to 8 include the
+``NEARL_QUERY_THREADS`` defaults to ``auto``, up to four threads per
+producer, capped by the available CPUs and the number of observer-frame
+pairs when the pool starts. Explicit limits from 1 to 8 include the
 producer itself. Each producer lazily starts helpers and reuses them across
 windows. Nearl divides the available CPUs among active producers, using CPU
 affinity where available. CPU quotas and other applications can further
-limit the resources available. Reduce the thread count on shared machines.
+limit the resources available. Set ``NEARL_QUERY_THREADS=1`` on single-CPU containers or when running many processes.
 
 Workers split the observer and frame pairs within a batch. Each pair preserves
 atom order and the original selection and residue expansion rules. Chemistry
@@ -40,21 +52,21 @@ callbacks and CUDA dispatch stay on their original threads. More workers can
 help host-bound workloads. Measure end-to-end time as well as query time,
 especially for small windows or GPU-bound grids.
 
-Density channel batching (experimental)
+Density channel batching
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Set both ``NEARL_SHARED_QUERY=1`` and ``NEARL_BATCH_DENSITY=1`` to try
-this path in ``Featurizer.run()``. Rebuild the CUDA extension first. Four to
+With a compatible CUDA extension, ``Featurizer.run()`` batches contiguous
+runs of compatible density channels automatically. Four to
 eight built-in DensityFlow channels must share the same coordinates, grid,
-cutoff, sigma and aggregation. Mixed samples and custom implementations
-use per-feature dispatch. Packed weights and outputs together are limited
+cutoff, sigma and aggregation. Other operations retain their original order
+and use per-feature dispatch. Packed weights and outputs together are limited
 to 32 MiB per batch, excluding scratch, queue and allocator overhead.
 
 The consumer uploads coordinates once, runs the existing kernels in stream
 order and collects the sample in one transfer. The writer still receives
 one grid per channel. This can save time on small grids with many channels.
-Benchmark your workload before enabling it, especially on large grids. A single-producer prefetch slot holds a whole
-eligible sample when this option is enabled.
+A single-producer prefetch slot holds a whole eligible sample when batched.
+Output backend selection is unchanged.
 
 .. automodule:: nearl.featurizer
    :members:

@@ -10,7 +10,7 @@ import numpy as np
 
 from . import config, constants, features, log, utils
 from ._execution import ExecutionPlan, execute
-from ._shared import QueryTeam, query_threads, window_rows
+from ._shared import QueryTeam, window_rows
 from .pipeline import (
     _ERROR,
     _SENTINEL,
@@ -751,9 +751,7 @@ class Featurizer:
             raise RuntimeError("Unexpected batch on legacy writer path")
 
     def _pipeline(self, output):
-        lanes = 1
-        if os.getenv("NEARL_SHARED_QUERY") == "1":
-            lanes = query_threads(min(self.TRAJECTORYNUMBER, self._producer_threads))
+        producer_count = min(self.TRAJECTORYNUMBER, self._producer_threads)
         # Reset the GPU busy-time accumulator for this run.
         features.Feature.gpu_busy_seconds = 0.0
 
@@ -765,7 +763,7 @@ class Featurizer:
             producers = [
                 threading.Thread(
                     target=self._produce_tasks,
-                    args=(buffer, lanes),
+                    args=(buffer, producer_count),
                     name="nearl-cpu-producer",
                     daemon=True,
                 )
@@ -785,7 +783,7 @@ class Featurizer:
                 producers.append(
                     threading.Thread(
                         target=self._produce_worker,
-                        args=(worker, buffer, indices, lanes),
+                        args=(worker, buffer, indices, producer_count),
                         name=f"nearl-cpu-producer-{wid}",
                         daemon=True,
                     )
@@ -933,7 +931,7 @@ class Featurizer:
         buffer.close()
 
     @annotate("Featurizer.produce", category="io")
-    def _produce_tasks(self, buffer, lanes=1):
+    def _produce_tasks(self, buffer, producer_count=1):
         """
         Background CPU producer (single-producer schedule): run all CPU
         preprocessing and feed GPU tasks to the buffer.
@@ -952,7 +950,7 @@ class Featurizer:
           single end-of-stream sentinel is enqueued) once every task has been
           produced.
         """
-        team = QueryTeam(lanes)
+        team = QueryTeam(producer_count)
         try:
             plan = ExecutionPlan(self.FEATURESPACE)
             for tid in range(self.TRAJECTORYNUMBER):
@@ -1037,7 +1035,7 @@ class Featurizer:
             buffer.close()
 
     @annotate("Featurizer.produce_worker", category="io")
-    def _produce_worker(self, worker, buffer, traj_indices, lanes=1):
+    def _produce_worker(self, worker, buffer, traj_indices, producer_count=1):
         """
         Background CPU producer (multi-producer schedule): run all CPU
         preprocessing for a disjoint subset of trajectories and feed GPU tasks
@@ -1058,7 +1056,7 @@ class Featurizer:
         traj_indices : np.ndarray
           The indices of the trajectories this worker should process.
         """
-        team = QueryTeam(lanes)
+        team = QueryTeam(producer_count)
         try:
             plan = ExecutionPlan(self.FEATURESPACE)
             for tid in traj_indices:

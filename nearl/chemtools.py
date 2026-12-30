@@ -9,6 +9,7 @@ from rdkit import Chem
 from rdkit.Chem import AllChem, rdFMCS, rdMolTransforms
 
 from . import config, log
+from ._defaults import enabled
 from .profiling import annotate
 
 # TODO check this function
@@ -260,7 +261,7 @@ def _label_atoms(trajectory, method, frame_index=0):
         return cached[1][method].copy()
 
     native = None
-    if method in _NATIVE_METHODS and os.getenv("NEARL_NATIVE_CHEM") == "1":
+    if method in _NATIVE_METHODS and enabled("NEARL_NATIVE_CHEM"):
         native = _native_labels(trajectory, frame_index, key)
     if native is None:
         mol = traj_to_obmol(trajectory, frame_index)
