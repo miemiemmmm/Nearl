@@ -69,7 +69,7 @@ class Mass(Feature):
 
         Notes
         -----
-        If a multiple frames are put to static feature, the frame_coords will take the first frame.
+        For a window, select ``frame_offset`` (the first frame by default).
 
         Run the query method from the parent class to get the mask of the atoms within the bounding box.
 
@@ -124,6 +124,7 @@ class Radius(Feature):
         )
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned atomic radii for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)
@@ -159,6 +160,7 @@ class Aromaticity(Feature):
             self.cached_array = np.array(atoms_aromatic, dtype=np.float32)
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned aromaticity flags for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)
@@ -195,6 +197,7 @@ class Ring(Feature):
             self.cached_array = np.array(atoms_in_ring, dtype=np.float32)
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned ring flags for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)
@@ -228,6 +231,7 @@ class Selection(Feature):
         self.cached_array[self.selected] = self.default_value
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned selection weights for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)
@@ -252,6 +256,7 @@ class HBondDonor(Feature):
         self.cached_array = np.array(atoms_hbond_donor, dtype=np.float32)
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned donor flags for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)
@@ -273,6 +278,7 @@ class HBondAcceptor(Feature):
         self.cached_array = np.array(atoms_hbond_acceptor, dtype=np.float32)
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned acceptor flags for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)
@@ -294,6 +300,7 @@ class Hybridization(Feature):
         self.cached_array = np.asarray(atoms_hybridization, dtype=np.float32)
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned hybridization weights for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)
@@ -334,6 +341,7 @@ class Backbone(Feature):
             self.cached_array = np.array(backboneness, dtype=np.float32)
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned backbone flags for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)
@@ -367,6 +375,7 @@ class AtomType(Feature):
         self.cached_array[np.where(self.atomic_numbers == self.focus_element)] = 1
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned atom type weights for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
 
@@ -551,6 +560,7 @@ class PartialCharge(Feature):
             self.cached_array = np.minimum(self.cached_array, 0)
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned partial charges for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)
@@ -570,6 +580,7 @@ class Electronegativity(Feature):
         )
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned electronegativities for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)
@@ -594,6 +605,7 @@ class Hydrophobicity(Feature):
         self.cached_array = np.abs(elecnegs - constants.ELECNEG[6])
 
     def query(self, topology, frame_coords, focal_point):
+        """Return local coordinates and aligned hydrophobicity weights for the selected frame."""
         if frame_coords.shape.__len__() == 3:
             frame_coords = frame_coords[self.frame_offset]
         idx_inbox, coord_inbox = super().query(topology, frame_coords, focal_point)

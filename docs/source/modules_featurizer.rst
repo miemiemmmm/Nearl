@@ -17,6 +17,8 @@ The shared ``DeviceContext`` retains device buffers, pinned input staging buffer
 and one pinned output buffer on its CUDA stream. Collection copies the completed
 output into ordinary NumPy memory, so result arrays do not retain CUDA-pinned memory.
 
+.. _execution-options:
+
 Automatic execution
 ~~~~~~~~~~~~~~~~~~~
 
@@ -72,6 +74,8 @@ Output backend selection is unchanged.
    :members:
    :undoc-members:
    :show-inheritance:
+
+.. _batch-writers:
 
 Batch writers
 ~~~~~~~~~~~~~
@@ -133,6 +137,8 @@ To add a backend, subclass nearl.io.BaseWriter. Implement write_batch(batch)
 and optionally open(schema), flush() and close(). The schema maps output keys
 to feature instances. Read only their configuration. The main thread opens
 and closes the backend. A single worker handles write_batch with backpressure.
+
+.. _cuda-batches:
 
 PyTorch CUDA batches
 ~~~~~~~~~~~~~~~~~~~~

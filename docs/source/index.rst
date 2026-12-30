@@ -36,9 +36,20 @@ Nearl
 
 
 .. toctree::
-   :maxdepth: 0
+   :maxdepth: 1
+   :caption: Advanced Usage
+
+   intro_visual
+   Execution Model <execution>
+   Output Writers <outputs>
+   Custom Feature Plugins <extending>
+   Performance Tuning <performance>
+
+
+.. toctree::
+   :maxdepth: 1
    :caption: API Reference
-   
+
    modules_features
    modules_featurizer
    modules_traj
