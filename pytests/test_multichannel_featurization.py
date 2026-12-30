@@ -1150,3 +1150,79 @@ def test_plugin_operator_pipeline(monkeypatch, threads, focused):
     copies = 4 if focused else 2
     assert sorted(writer["0"]) == [6] * copies + [8] * copies
     np.testing.assert_array_equal(writer["0"] + 1, writer["1"])
+
+
+def test_shared_plugin_respects_cooperative_query(monkeypatch):
+    from nearl._shared import query_window
+    from nearl.backends import FeatureCapabilities
+    from nearl.features import DynamicFeature
+
+    class Mixin(DynamicFeature):
+        pass
+
+    @FeatureCapabilities(shared_query=True)
+    class Descriptor(DensityFlow, Mixin):
+        pass
+
+    def custom(self, *args):
+        raise RuntimeError("cooperative query")
+
+    monkeypatch.setattr(Mixin, "query", custom, raising=False)
+    with pytest.raises(TypeError, match="dynamic query"):
+        FeatureCapabilities(shared_query=True)(type("Other", (DensityFlow, Mixin), {}))
+
+    traj = _Trajectory("a", "a")
+    channels = [
+        Descriptor(weight_type="atomic_number", outkey=str(i)) for i in range(2)
+    ]
+    _pipeline(dict(enumerate(channels)))
+    for feature in channels:
+        feature.cache(traj)
+    with pytest.raises(RuntimeError, match="cooperative query"):
+        list(next(query_window(channels, traj.top, traj.xyz, FOCI)))
+
+
+def test_plugin_import_under_query_instrumentation(monkeypatch):
+    from nearl._shared import query_window
+    from nearl.backends import FeatureCapabilities
+
+    def patched(*args):
+        raise RuntimeError("instrumented")
+
+    monkeypatch.setattr(DensityFlow, "query", patched)
+
+    @FeatureCapabilities(shared_query=True)
+    class Descriptor(DensityFlow):
+        pass
+
+    traj = _Trajectory("a", "a")
+    with pytest.raises(RuntimeError, match="instrumented"):
+        list(next(query_window([Descriptor(), Descriptor()], traj.top, traj.xyz, FOCI)))
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_shared_plugin_ignores_initial_mask_without_selection(reverse):
+    from nearl._shared import query_window
+    from nearl.backends import FeatureCapabilities
+
+    @FeatureCapabilities(shared_query=True)
+    class Descriptor(DensityFlow):
+        def cache(self, traj):
+            super().cache(traj)
+            self.selected = self.atomic_numbers > 6
+
+    traj = _Trajectory("a", "a")
+    channels = [
+        Descriptor(weight_type="atomic_number", outkey="plugin"),
+        _channels()["element"],
+    ]
+    if reverse:
+        channels.reverse()
+    _pipeline(dict(enumerate(channels)))
+    for f in channels:
+        f.cache(traj)
+    row = next(query_window(channels, traj.top, traj.xyz[:3], FOCI))
+    expected = _reference("element", "a", traj.xyz[:3], FOCI[0])
+    for coords, weights in row:
+        np.testing.assert_array_equal(coords, expected[0])
+        np.testing.assert_array_equal(weights, expected[1])

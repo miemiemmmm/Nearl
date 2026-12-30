@@ -10,7 +10,7 @@ import numpy as np
 
 from . import commands, features
 from ._defaults import enabled
-from .backends import _contract
+from .backends import _contract, _inherits_dynamic_query
 from .features import _BUILTIN_QUERIES, _BUILTIN_RUNS
 from .profiling import nvtx_range
 
@@ -101,7 +101,10 @@ def _standard_query(feat):
         return True
     contract = _contract(cls)
     return (
-        contract is not None and contract[0].shared_query and cls.query is contract[1]
+        contract is not None
+        and contract[0].shared_query
+        and cls.query is contract[1]
+        and _inherits_dynamic_query(cls)
     )
 
 
@@ -159,6 +162,7 @@ def query_window(features, top, frames, centers, *, consumers=None, team=None):
     private = [i for i, feat in enumerate(consumers) if _private_coordinates(feat)]
     frames = np.ascontiguousarray(frames, dtype=np.float64)
     prepared = []
+    all_atoms = None
     for group in groups.values():
         f = features[group[0]]
         half = f.spacing / 2
@@ -170,7 +174,14 @@ def query_window(features, top, frames, centers, *, consumers=None, team=None):
         columns = np.stack([features[i].cached_array for i in group]).astype(
             np.float32, copy=False
         )
-        prepared.append((group, boxes, columns))
+        # DynamicFeature.query ignores cached masks without a selection.
+        if f.selection is None:
+            if all_atoms is None:
+                all_atoms = np.ones(top.n_atoms, dtype=bool)
+            selected = all_atoms
+        else:
+            selected = f.selected
+        prepared.append((group, boxes, columns, selected))
 
     # Target 32 MiB or one large sample. Allow two index slots per
     # selected atom for vector growth, plus any private coordinate copies.
@@ -198,13 +209,13 @@ def query_window(features, top, frames, centers, *, consumers=None, team=None):
 
 def _batch(features, frames, prepared, start, step, workers):
     rows = [[None] * len(features) for _ in range(step)]
-    for group, boxes, columns in prepared:
+    for group, boxes, columns, selected in prepared:
         f = features[group[0]]
         with nvtx_range("query.observers", category="query"):
             batch = commands.host_actions.query_observers(
                 frames,
                 boxes[start : start + step],
-                f.selected,
+                selected,
                 f.resids,
                 f.byres,
                 columns,

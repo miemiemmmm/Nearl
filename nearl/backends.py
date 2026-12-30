@@ -12,6 +12,17 @@ def _name(value):
     return value
 
 
+def _inherits_dynamic_query(cls):
+    # DensityFlow and MarchingObservers delegate through super(). A mixin
+    # later in the MRO can change the query even if cls.query looks standard.
+    for base in cls.__mro__:
+        if base is DynamicFeature:
+            return True
+        if base not in _BUILTIN_QUERIES and "query" in vars(base):
+            return False
+    return False
+
+
 @dataclass(frozen=True)
 class FeatureCapabilities:
     """Decorate a concrete Feature class. Subclasses must opt in separately."""
@@ -30,10 +41,7 @@ class FeatureCapabilities:
     def __call__(self, cls):
         if not isinstance(cls, type) or not issubclass(cls, Feature):
             raise TypeError("Capabilities require a Feature subclass")
-        if self.shared_query and (
-            not issubclass(cls, DynamicFeature)
-            or not any(cls.query is q for q in _BUILTIN_QUERIES.values())
-        ):
+        if self.shared_query and not _inherits_dynamic_query(cls):
             raise TypeError("Shared queries require an inherited dynamic query")
         if "_nearl_contract" in vars(cls):
             raise ValueError("Capabilities already declared")
