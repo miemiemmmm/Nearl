@@ -69,7 +69,7 @@ Both features accept the following core arguments.
     - How the ``F`` per-frame values collapse into one. See `Choosing the aggregation`_.
   * - ``cutoff``
     - For ``DensityFlow``, the radius beyond which an atom stops contributing to a grid point.
-      For ``MarchingObservers``, the radius each observer can see.
+      For ``MarchingObservers``, the search radius of each observer.
   * - ``sigma``
     - Width of the Gaussian used by ``DensityFlow``. ``MarchingObservers`` does not use it.
   * - ``obs``
@@ -83,9 +83,9 @@ given once in ``FEATURIZER_PARMS``.
 
 .. note::
 
-  ``selection`` decides *which atoms* are transcribed. :meth:`register_focus
-  <nearl.featurizer.Featurizer.register_focus>` decides *where the box sits*. Selecting the
-  pocket while focusing on the ligand is a common and deliberate combination.
+  ``selection`` determines *which atoms* contribute to the grid. :meth:`register_focus
+  <nearl.featurizer.Featurizer.register_focus>` sets the *center of the grid*.
+  A common choice is to select pocket atoms and center the grid on the ligand.
 
 
 Property density flow
@@ -98,9 +98,9 @@ Property density flow
 Each selected atom spreads its weight over grid points strictly inside
 ``cutoff`` using a Gaussian of width ``sigma``. Nearl normalizes the
 weights over the sampled neighborhood before clipping it to the grid.
-An atom near the boundary can therefore deposit only part of its weight. Stacking the frames gives a
-density field that evolves over the window, and the aggregation asks one question of the
-short time series sitting at each grid point.
+An atom near the boundary can therefore deposit only part of its weight.
+Stacking the frames gives a density field that evolves over the window.
+The aggregation function summarizes the time series at each grid point.
 
 .. code-block:: python
 
@@ -129,10 +129,10 @@ Marching observers
   :width: 800
   :align: center
 
-Each grid point is a fixed observer with a viewing radius of ``cutoff``
-that includes atoms exactly on the boundary. In each frame it looks at the selected atoms inside that radius
-and reports a single number, chosen with ``obs``. The ``F`` reports are then aggregated like
-any other dynamic feature.
+Each grid point acts as a fixed observer. In each frame, the observer computes
+the quantity specified by ``obs`` for selected atoms within ``cutoff``, including
+atoms exactly on the boundary. Nearl then aggregates the ``F`` values at each
+grid point as it does for other dynamic features.
 
 .. code-block:: python
 
@@ -228,7 +228,7 @@ The following weights use topology information or a constant.
   * - ``backboneness``
     - ``1`` for backbone atoms (``N``, ``CA``, ``C``, ``O``, ``HA``, ``HN``)
   * - ``sidechainness``
-    - ``1`` for everything that is not backbone
+    - ``1`` for non-backbone atoms
   * - ``atom_type``
     - ``1`` for atoms of one element. Requires ``element_type`` (an atomic number)
 
@@ -252,17 +252,16 @@ features can share chemical perception work.
   * - ``hbond_acceptor``
     - ``1`` for hydrogen-bond acceptors
 
-``partial_charge`` is the remaining option, and the only one with a caveat in both
-directions.
+When using ``partial_charge``, consider both the source and the sign of the charges.
 
 .. warning::
 
   As a dynamic weight, ``partial_charge`` always reads the charges carried by the topology,
   with both signs kept. The ``charge_type`` and ``keep_sign`` arguments of
   :class:`PartialCharge <nearl.features.PartialCharge>` are not forwarded through
-  ``weight_type``. A topology without charges (a PDB, for instance) therefore has nothing to
-  offer here, and where charges do exist, positive and negative contributions cancel when
-  they land on the same grid point. Register a standalone
+  ``weight_type``. A topology without charges, such as a typical PDB file, cannot
+  supply these weights. Positive and negative contributions at the same grid
+  point can cancel. Register a standalone
   :class:`PartialCharge <nearl.features.PartialCharge>` feature when a specific charge source
   (such as `ChargeFW2 <https://github.com/sb-ncbr/ChargeFW2>`_) or a single polarity
   is needed.
@@ -284,7 +283,7 @@ directions.
 Choosing the aggregation
 ------------------------
 
-The aggregation turns the ``F`` values at a grid point into the number that is finally stored.
+The aggregation function reduces the ``F`` values at each grid point to a single stored value.
 
 .. list-table::
   :header-rows: 1

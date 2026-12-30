@@ -5,19 +5,19 @@ Nearl
    :start-after: |pythonver| |license| |rtdlink|
    :end-before: Feature Representations
 
-Choose a first run
-------------------
+Example workflows
+-----------------
 
-Begin with :doc:`installation`. Use the source revision that matches
-these pages. Development builds may report the previous release number.
+Follow the :doc:`installation` guide for the source revision used in
+this documentation. Development builds may report the previous release number.
 
-* **CPU, no downloads** — :doc:`tutorial6` creates two PDB structures
-  and checks the positions of two mass peaks in HDF5.
-* **CUDA, example trajectory** — :doc:`quick_start` builds eight channels
-  and checks the output of ten time windows. See :doc:`modules_featurizer`
-  to stream batches instead of writing a file.
-* **Training** — :doc:`tutorial5` uses synthetic grids to check a PyTorch
-  training loop on the CPU. No trajectory files are required.
+* **CPU (locally generated data)** — :doc:`tutorial6` creates two PDB files
+  and verifies the positions of two mass peaks in the HDF5 output.
+* **CUDA (example trajectory)** — :doc:`quick_start` computes eight channels
+  and checks the output for ten time windows. See :doc:`modules_featurizer`
+  for instructions on streaming batches instead of writing a file.
+* **Training (synthetic grids)** — :doc:`tutorial5` tests a PyTorch training
+  loop on the CPU without trajectory files.
 
 .. toctree::
    :maxdepth: 2

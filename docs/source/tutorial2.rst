@@ -4,8 +4,8 @@ Load custom trajectories
 Combine a topology file with coordinates from HDF5. The example uses
 the layout of the `MISATO dataset <https://doi.org/10.1038/s43588-024-00627-2>`_.
 If your files already follow that layout, Nearl also provides
-``nearl.io.MisatoTraj``. Here we write an adapter so that you can change
-the dataset names, topology paths or identity scheme.
+``nearl.io.MisatoTraj``. This example shows how to write an adapter for
+different dataset names, topology paths or identity schemes.
 
 :download:`Download tutorial2_customize_traj.py <_static/tutorial2_customize_traj.py>`.
 Run ``python tutorial2_customize_traj.py`` with PyTraj, h5py and Nearl
@@ -36,7 +36,7 @@ Check the adapter offline
 -------------------------
 
 Create a two-atom topology and four frames. The ``:MOL`` mask retains
-only the second atom. Stride two picks frames zero and two, so the expected
+only the second atom. A stride of two selects frames 0 and 2, so the expected
 x coordinates are 3 and 5 Å. The check prints ``demo (2, 1, 3)``.
 
 .. literalinclude:: _static/tutorial2_customize_traj.py

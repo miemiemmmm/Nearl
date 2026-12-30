@@ -10,8 +10,8 @@ Build an index map
 ------------------
 
 The following two PDB files contain the same ligand and water in reverse
-order. We use a mask to generate the groups here. You can substitute indices
-from an external annotation after checking they refer to the topology
+order. This example uses a mask to generate the index groups. If you use
+indices from an external annotation, verify that they match the topology
 **after** any filtering. Use a nonempty list of zero-based positions for each
 key. PDB atom serial numbers can differ from these positions.
 

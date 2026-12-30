@@ -30,14 +30,15 @@ masses.
 
 :download:`Download the training example <_static/tutorial5_train.py>`
 
-The first and last losses show whether the optimizer learned from this
-repeated batch. They give no estimate of performance on new molecules.
+Compare the initial and final losses to check whether the optimizer reduced
+the loss on this repeated batch. This check does not measure how well the
+model generalizes to new molecules.
 
 Use your own data
 -----------------
 
-#. Adapt the row count and replace the example peak assertion with a
-   check of your own labels. Use your feature file. Supply one integer class
+#. Adjust the row count to match your feature file and replace the example
+   peak assertion with a check of your labels. Supply one integer class
    label per row under ``label``, or join labels by sample identity before
    calling ``read_batch``. Nearl does not infer training labels from grids.
 #. Verify the mapping from rows to structures. If producers run in parallel,

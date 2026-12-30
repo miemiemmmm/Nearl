@@ -9,7 +9,7 @@ ligand focus and produces one row per channel.
 Choose the grid calculation
 ---------------------------
 
-The downloadable example writes two tiny PDB files and an HDF5 file in a
+The downloadable example writes two small PDB files and an HDF5 file in a
 temporary directory. Run it from the download directory with Nearl installed.
 
 .. code-block:: console
@@ -19,9 +19,9 @@ temporary directory. Run it from the download directory with Nearl installed.
 The default CPU example uses Nearl's compiled host extension for the spatial
 query. A custom ``BinnedMass`` then assigns the entire mass of each atom to
 the nearest grid sample. Nearl supplies positions relative to sample zero.
-The half-spacing shift places bin edges halfway between samples. A tie
-goes to the higher index. For the built-in Gaussian ``Mass`` feature, use a CUDA build
-and a visible GPU.
+The half-spacing shift places bin edges halfway between samples. If two samples are
+equally close, ``BinnedMass`` selects the higher index. For the built-in
+Gaussian ``Mass`` feature, use a CUDA build and a visible GPU.
 
 .. code-block:: console
 
@@ -58,6 +58,6 @@ known left/right labels. One producer and one site per file keep the
 two input rows in order. With multiple producers, capture sample IDs
 from the batch metadata before joining external labels.
 
-For your own structures replace the generated paths, masks, expected
+For your own structures, replace the generated paths, masks, expected
 peaks and labels. Keep the actual input order and verify each structure's
 residue names. The fixed labels apply only to these two example structures.
