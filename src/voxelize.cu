@@ -47,7 +47,7 @@ __global__ void coordi_interp_global(const float *coord, float *interpolated, in
 template <bool Large> struct BoxIndex {
   unsigned ny, nz, inv_plane = 0, inv_row = 0;
 
-  __device__ BoxIndex(unsigned y, unsigned z, int count) : ny(y), nz(z) {
+  __device__ BoxIndex(unsigned y, unsigned z, unsigned count) : ny(y), nz(z) {
     // Only positive, non-empty boxes are visited. With divisor d and index i,
     // ceil(2^32 / d) overestimates the scaled quotient by less than i / 2^32.
     // When i*d < 2^32 this is less than 1/d, so truncation is exact.
@@ -161,7 +161,9 @@ __global__ void frame_interp_global(const float *coords_frame, float *weights_fr
     const int n_nx = nhi_x - nlo_x + 1;
     const int n_ny = nhi_y - nlo_y + 1;
     const int n_nz = nhi_z - nlo_z + 1;
-    const int norm_box_nr = (n_nx > 0 && n_ny > 0 && n_nz > 0) ? n_nx * n_ny * n_nz : 0;
+    // Leave headroom for float-rounded ball endpoints and the final block stride.
+    const unsigned norm_box_nr =
+        (n_nx > 0 && n_ny > 0 && n_nz > 0) ? static_cast<unsigned>(n_nx) * n_ny * n_nz : 0;
 
     const auto accumulate = [&](int x, int y, int z) {
       const float dist_sq = distance_sq(x, y, z);
@@ -184,14 +186,14 @@ __global__ void frame_interp_global(const float *coords_frame, float *weights_fr
       const int plane_bits = zbits + __ffs(n_ny) - 1;
       const int z = nlo_z + (tid & (n_nz - 1));
 #pragma unroll 4
-      for (int bid = tid; bid < norm_box_nr; bid += BLOCK_SIZE) {
-        const int x = nlo_x + (bid >> plane_bits);
-        const int y = nlo_y + ((bid >> zbits) & (n_ny - 1));
+      for (unsigned bid = tid; bid < norm_box_nr; bid += BLOCK_SIZE) {
+        const int x = nlo_x + static_cast<int>(bid >> plane_bits);
+        const int y = nlo_y + static_cast<int>((bid >> zbits) & (n_ny - 1));
         accumulate(x, y, z);
       }
     } else {
       const BoxIndex<Large> norm_idx(n_ny, n_nz, norm_box_nr);
-      for (int bid = tid; bid < norm_box_nr; bid += num_threads) {
+      for (unsigned bid = tid; bid < norm_box_nr; bid += num_threads) {
         const int3 offset = norm_idx.offset(bid);
         accumulate(nlo_x + offset.x, nlo_y + offset.y, nlo_z + offset.z);
       }
@@ -244,7 +246,7 @@ __global__ void frame_interp_global(const float *coords_frame, float *weights_fr
 
   // Expose independent distance and address calculations across scatter iterations.
 #pragma unroll(Large ? 4 : 1)
-  for (int bid = tid; bid < scatter_box_nr; bid += num_threads) {
+  for (unsigned bid = tid; bid < static_cast<unsigned>(scatter_box_nr); bid += num_threads) {
     const int3 offset = scatter_idx.offset(bid);
     const int x = slo_x + offset.x;
     const int y = slo_y + offset.y;

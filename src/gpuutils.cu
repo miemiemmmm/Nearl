@@ -286,8 +286,9 @@ __global__ void gridwise_aggregation_global(float *d_in, float *d_out, const int
  */
 void aggregate_host(float *voxel_traj, float *result_grid, const int frame_number,
                     const int grid_number, const int type_agg) {
-  unsigned int grid_size = (grid_number + BLOCK_SIZE - 1) / BLOCK_SIZE;
   check_frame_count(frame_number);
+  const size_t elements = static_cast<size_t>(frame_number) * grid_number;
+  const unsigned grid_size = (static_cast<unsigned>(grid_number) + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
   DeviceContext *ctx = get_global_device_context();
   const bool use_ctx = ctx && ctx->valid();
@@ -297,15 +298,14 @@ void aggregate_host(float *voxel_traj, float *result_grid, const int frame_numbe
   float *voxel_traj_gpu;
   float *tmp_grid_gpu;
   if (use_ctx) {
-    voxel_traj_gpu = ctx->get_buffer_f(static_cast<size_t>(frame_number) * grid_number,
-                                       static_cast<size_t>(BufferSlot::TRAJ_DYNAMICS));
+    voxel_traj_gpu = ctx->get_buffer_f(elements, static_cast<size_t>(BufferSlot::TRAJ_DYNAMICS));
     tmp_grid_gpu = ctx->get_buffer_f(grid_number, static_cast<size_t>(BufferSlot::OUTPUT_GRID));
   } else {
-    CUDA_CHECK(cudaMalloc(&voxel_traj_gpu, frame_number * grid_number * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&voxel_traj_gpu, elements * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&tmp_grid_gpu, grid_number * sizeof(float)));
   }
 
-  copy_h2d_async(ctx, voxel_traj_gpu, voxel_traj, frame_number * grid_number * sizeof(float),
+  copy_h2d_async(ctx, voxel_traj_gpu, voxel_traj, elements * sizeof(float),
                  BufferSlot::TRAJ_DYNAMICS, stream);
   CUDA_CHECK(cudaMemsetAsync(tmp_grid_gpu, 0, grid_number * sizeof(float), stream));
 
