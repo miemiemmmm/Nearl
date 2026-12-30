@@ -41,10 +41,11 @@ Welcome to Nearl's documentation!
    :maxdepth: 1
    :caption: Advanced Usage
 
-   execution
-   outputs
-   extending
-   performance
+   intro_visual
+   Execution Model <execution>
+   Output Writers <outputs>
+   Custom Feature Plugins <extending>
+   Performance Tuning <performance>
 
 
 .. toctree::
