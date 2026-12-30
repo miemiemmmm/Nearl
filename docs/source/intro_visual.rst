@@ -1,5 +1,7 @@
-Visualize the features
-======================
+:orphan:
+
+Feature Visualization
+=====================
 
 Several command line interfaces (CLI) are provided to perform visual inspection on the 3D-voxel features.
 

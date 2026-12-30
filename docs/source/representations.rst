@@ -20,7 +20,4 @@ See :doc:`intro_dynfeat` for the available weights, observables and reductions.
 To map an array index back to the trajectory or check a value near the
 grid boundary, see :doc:`science`.
 
-.. toctree::
-   :maxdepth: 1
-
-   intro_visual
+To inspect a slice or explore a grid in 3D, see :doc:`intro_visual`.
