@@ -13,7 +13,17 @@ This example uses PyTorch and a temporary HDF5 file with the same two
 channel names as :doc:`tutorial6`. The inputs are synthetic. A fixed ligand
 peak marks the center. The alanine peak lies on the left for class 0 and on
 the right for class 1. This makes it possible to verify label alignment by
-inspecting a single voxel before training.
+comparing the two candidate peak positions before training.
+
+.. code-block:: bash
+
+   python tutorial5_train.py
+
+Expect a finite loss that decreases over ten updates. To read actual
+mass grids, generate ``sites.h5`` with :doc:`tutorial6` and run
+``python tutorial5_train.py --features sites.h5``. That file has two
+rows. The same peak comparison works with both unit peaks and atomic
+masses.
 
 .. literalinclude:: _static/tutorial5_train.py
    :language: python
@@ -26,7 +36,8 @@ repeated batch. They give no estimate of performance on new molecules.
 Use your own data
 -----------------
 
-#. Replace the temporary file with your feature file. Supply one integer class
+#. Adapt the row count and replace the example peak assertion with a
+   check of your own labels. Use your feature file. Supply one integer class
    label per row under ``label``, or join labels by sample identity before
    calling ``read_batch``. Nearl does not infer training labels from grids.
 #. Verify the mapping from rows to structures. If producers run in parallel,

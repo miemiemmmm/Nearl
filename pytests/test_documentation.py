@@ -79,3 +79,9 @@ def test_cuda_examples(tmp_path):
     for name in CUDA:
         run_script(tmp_path, DOCS / "_static" / name)
     run_script(tmp_path, DOCS / "_static" / OFFLINE[-1], "--cuda")
+
+
+def test_train_on_saved_grids(tmp_path):
+    output = tmp_path / "sites.h5"
+    run_script(tmp_path, DOCS / "_static" / OFFLINE[-1], "--output", output)
+    run_script(tmp_path, DOCS / "_static" / "tutorial5_train.py", "--features", output)

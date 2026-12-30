@@ -1,6 +1,7 @@
 """Generate two aligned mass channels per single-frame PDB file."""
 
 import argparse
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,18 +18,24 @@ class BinnedMass(Mass):
     """Deposit each atom into one bin on the CPU, without Gaussian smoothing."""
 
     def run(self, coords, weights):
-        return commands.discretize_coord(coords, weights, self.dims, self.spacing)
+        # Convert sample-centered coordinates to lower bin edges before flooring.
+        return commands.discretize_coord(
+            coords + self.spacing / 2, weights, self.dims, self.spacing
+        )
 
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--cuda", action="store_true", help="Use Gaussian Mass grids")
+parser.add_argument(
+    "--output", type=Path, help="Keep the labeled example in a new file"
+)
 args = parser.parse_args()
 channel = Mass if args.cuda else BinnedMass
 
 with TemporaryDirectory() as directory:
     root = Path(directory)
     paths = []
-    for i, x in enumerate([-2.0, 2.0]):
+    for i, x in enumerate([-2.1, 2.1]):
         path = root / f"complex{i}.pdb"
         path.write_text(
             f"ATOM      1  CA  ALA A   1    {x:8.3f}   0.000   0.000  1.00  0.00           C\n"
@@ -65,3 +72,12 @@ with TemporaryDirectory() as directory:
                 if not args.cuda:
                     np.testing.assert_allclose(row.sum(), 12.011)
             print(name, rows.shape)
+
+    if args.output:
+        # One producer, one frame and one site per file preserve input order.
+        with h5py.File(output, "a") as grids:
+            grids["label"] = [0, 1]  # Left, right
+            grids["structure"] = [path.stem.encode() for path in paths]
+        with open(output, "rb") as source, args.output.open("xb") as target:
+            shutil.copyfileobj(source, target)
+        print("Saved", args.output)
