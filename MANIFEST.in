@@ -8,5 +8,6 @@ include src/*.cuh
 include src/dlpack.NOTICE
 
 include README.rst
+include CHANGELOG.md
 include LICENSE
 include src/chem_build.py

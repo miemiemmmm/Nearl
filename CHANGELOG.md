@@ -1,8 +1,33 @@
 # Changelog
 
-## Unreleased
+## 0.2.0rc1
+
+This release candidate introduces shared processing for molecular feature
+channels and new ways to stream results. Before reusing data from 0.1.0,
+check non-cubic grids and time windows longer than 512 frames.
+
+### Added
+- Stream aligned samples with `Featurizer.iter_batches()`. Use
+  `HDF5Writer` for files, `MemoryWriter` for NumPy arrays or
+  `DLPackWriter` for PyTorch CUDA tensors. The existing `outfile` API
+  remains available for custom dump hooks.
+- Register feature plugins and native operators, including plugins
+  distributed as separate Python packages.
+- Profile feature extraction with NVTX ranges and compare host and
+  end-to-end workloads with the multichannel benchmark.
+- Document CPU and CUDA installation, grid conventions, runnable tutorials
+  and plugin development.
+- Expose `ObservableType` and `AggregationType` in `nearl.all_actions` alongside integer IDs.
 
 ### Changed
+- Replace the Numba query kernels with a C++ host extension. Building
+  Nearl requires a C++17 compiler even on CPU-only systems.
+- Automatically share spatial queries across compatible dynamic channels,
+  reuse topology properties and batch compatible CUDA density calculations.
+  Shared queries can use multiple native workers. Native chemistry requires
+  a separately built extension with matching Open Babel bindings.
+- Reuse CUDA buffers and HDF5 dataset handles and reduce repeated Gaussian
+  normalization work for compatible large grids.
 - Retire the repository's CASF and MISATO lists, PDBBind tables and
   machine-specific research scripts. The original [data](https://github.com/miemiemmmm/Nearl/tree/v0.1.0/data)
   and [scripts](https://github.com/miemiemmmm/Nearl/tree/v0.1.0/scripts)
@@ -11,9 +36,6 @@
 - For indexed runs of `scripts/benchmark_dataset.py`, supply a local
   affinity CSV with `--baseline_map`. The previous relative path still
   works if you provide the file there. Paired trajectories need no table.
-
-### Added
-- Expose `ObservableType` and `AggregationType` in `nearl.all_actions` alongside integer IDs.
 
 ### Fixed
 - Align voxel and observer axes with NumPy (x, y, z) on non-cubic grids.
