@@ -56,3 +56,76 @@ def test_plugin_registration_preserves_class_and_legacy_hooks():
         engine.register_feature(FeatureSpec("tests.descriptor", outkey="d"))
     assert [plugin] == engine.FEATURESPACE
     assert engine.FEATURENUMBER == 1
+
+
+def test_discovery_is_explicit_and_idempotent(monkeypatch):
+    from importlib import metadata
+
+    calls = []
+
+    class Point:
+        name = "example.mass"
+
+        def load(self):
+            calls.append(self.name)
+            return features.Mass
+
+    class Catalog:
+        def select(self, *, group):
+            assert group == "nearl.features"
+            return [Point()]
+
+    monkeypatch.setattr(metadata, "entry_points", Catalog)
+    registry = FeatureRegistry()
+    with pytest.raises(KeyError):
+        registry.resolve("example.mass")
+    assert calls == []
+    assert registry.discover() == ("example.mass",)
+    assert registry.resolve("example.mass") is features.Mass
+    assert registry.discover() == ("example.mass",)
+    with pytest.raises(KeyError):
+        FeatureSpec("example.mass").resolve()
+
+
+def test_discovery_rejects_conflicts_before_loading(monkeypatch):
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    def load():
+        pytest.fail("conflicting entry points should not be imported")
+
+    point = SimpleNamespace(name="duplicate", value="demo:First", load=load)
+    other = SimpleNamespace(name="duplicate", value="demo:Second", load=load)
+    monkeypatch.setattr(
+        metadata, "entry_points", lambda: {"nearl.features": [point, other]}
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        FeatureRegistry().discover()
+
+
+def test_failed_discovery_does_not_publish_partial_classes(monkeypatch):
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    points = [
+        SimpleNamespace(name="first", value="demo:First", load=lambda: features.Mass),
+        SimpleNamespace(name="invalid", value="demo:Invalid", load=lambda: object),
+    ]
+    monkeypatch.setattr(metadata, "entry_points", lambda: {"nearl.features": points})
+    registry = FeatureRegistry()
+    with pytest.raises(TypeError):
+        registry.discover()
+    with pytest.raises(KeyError):
+        registry.resolve("first")
+
+
+def test_legacy_discovery_repeated_metadata(monkeypatch):
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    points = [
+        SimpleNamespace(name="mass", value="demo:Mass", load=lambda: features.Mass)
+        for _ in range(2)
+    ]
+    monkeypatch.setattr(metadata, "entry_points", lambda: {"nearl.features": points})
+    assert FeatureRegistry().discover() == ("mass",)

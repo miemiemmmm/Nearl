@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61", "wheel", "pybind11"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nearl-example-count"
+version = "0.1.0"
+requires-python = ">=3.9"
+dependencies = ["nearl", "numpy"]
+
+[project.entry-points."nearl.features"]
+"example.nonzero" = "nearl_example_count:NonzeroWeights"

@@ -57,3 +57,9 @@ jobs:
           cp src/chem_actions.so nearl/
           python -c "import openbabel; from nearl import chem_actions; print(chem_actions.version)"
           NEARL_NATIVE_CHEM=1 python -m pytest -q pytests/test_obmol_cache.py pytests/test_cache_properties.py
+
+      - name: Load a separately packaged CPU operator
+        shell: bash -el {0}
+        run: |
+          python -m pip install --no-deps --no-build-isolation ./examples/native_feature
+          python -I examples/native_feature/check.py

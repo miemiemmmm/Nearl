@@ -145,6 +145,39 @@ class BackendRegistry:
 
         return register_operator
 
+    def register_native(
+        self,
+        backend,
+        operation,
+        kernel,
+        *,
+        pack,
+        compatible=_always,
+        min_channels=1,
+        max_channels=1,
+    ):
+        """Bind one synchronous extension call per group of compatible features.
+
+        pack receives ordered (feature, args) pairs and returns positional
+        arguments. The kernel must return owned host results in channel order.
+        DLPack output uses the ordinary per-feature run method.
+        """
+        if not callable(kernel) or not callable(pack):
+            raise TypeError("Expected a callable kernel and argument packer")
+
+        @self.register(
+            backend,
+            operation,
+            compatible=compatible,
+            min_channels=min_channels,
+            max_channels=max_channels,
+        )
+        def invoke(batch):
+            args = pack(batch)
+            if not isinstance(args, tuple):
+                raise TypeError("Native operator pack must return a tuple")
+            return kernel(*args)
+
     def resolve(self, feature):
         """Return the operator declared on this exact class, or None for run()."""
         contract = _contract(type(feature))

@@ -27,6 +27,41 @@ class FeatureRegistry:
 
         return register_class
 
+    def discover(self):
+        """Load installed nearl.features entry points into this registry.
+
+        Call explicitly before starting workers. Loading executes trusted package
+        code. Entry points export classes, not factories or initialization hooks.
+        """
+        from importlib import metadata
+
+        catalog = metadata.entry_points()
+        if hasattr(catalog, "select"):
+            entries = catalog.select(group="nearl.features")
+        else:  # Python 3.9
+            # A source tree and its installed wheel can both be visible.
+            # Coalesce only identical targets, never competing implementations.
+            entries = {
+                (point.name, point.value): point
+                for point in catalog.get("nearl.features", ())
+            }.values()
+
+        points = {}
+        for entry in entries:
+            if entry.name in points:
+                raise ValueError(f"Duplicate feature entry point: {entry.name}")
+            points[entry.name] = entry
+
+        # Validate all classes before publishing any discovered mapping.
+        # Imports can have side effects, so check against the live names after loading.
+        loaded = [(name, points[name].load()) for name in sorted(points)]
+        staged = FeatureRegistry()
+        staged._classes.update(self._classes)
+        for name, cls in loaded:
+            staged.register(name)(cls)
+        self._classes.update(staged._classes)
+        return tuple(name for name, _ in loaded)
+
     def resolve(self, name):
         """Look up a class without importing modules or constructing an instance."""
         return self._classes[name]
@@ -38,6 +73,7 @@ class FeatureRegistry:
 
 _default = FeatureRegistry()
 register_feature = _default.register
+discover_features = _default.discover
 
 for _name in (*features.__all__, "Radius", "LabelStepping"):
     _cls = getattr(features, _name)
