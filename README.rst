@@ -4,43 +4,66 @@ Nearl
 |pythonver| |license| |rtdlink|
 
 
-`Nearl <https://github.com/miemiemmmm/Nearl>`_ is an open-source machine learning framework designed to mine protein dynamics information from molecular dynamics (MD) trajectories. 
-The current release focuses on a 3D voxel-based representation for use in 3D convolutional neural networks (3D-CNNs). 
+`Nearl <https://github.com/miemiemmmm/Nearl>`_ converts molecular structures
+and trajectories into 3D feature grids for machine learning. Center a grid
+on a binding site, choose which atoms contribute and compare snapshots
+with changes over a time window.
 
+What can I compute?
+-------------------
 
-Key Features
-------------
-- **Automated pipeline** for featurizing MD trajectories 
-- Flexible definition of features and trajectory supplier 
-- User-friendly API for customizing featurization workflow
-- Support for true 3D dynamic and static features 
-- Pre-built 3D-CNN models for machine learning training and development 
+* **Static features** map properties such as mass onto a grid for one frame.
+* **DensityFlow** reduces a series of per-frame grids to a statistic at each point.
+* **MarchingObservers** measure local neighborhoods over time. For example,
+  mean occupancy gives the fraction of frames in which a site is occupied.
 
+The featurizer can share spatial queries across compatible channels and
+schedule CPU preprocessing alongside CUDA work. Write results to HDF5,
+consume NumPy batches, or stream CUDA tensors into PyTorch. You can also
+register your own Python features and compiled operators.
 
-Documentation
--------------
-The installation guide and tutorials are available on `ReadTheDocs <https://nearl.readthedocs.io/en/latest/installation.html>`_. 
+Getting started
+---------------
 
-
-Quick Start
------------
-Below is a simple example demonstrating how to featurize an example trajectory set with Nearl. 
-The resulting feature, with dimensions of ``32×32×32`` and a grid resolution of ``0.5``, represents the mass distribution of substructures near all ``ARG`` residues.  
-A small example dataset (approximately ``26MB``) will be downloaded to the directory ``/tmp/test``. 
-For more details, please refer to the `documentation <https://nearl.readthedocs.io/en/latest/>`_.
+Read the `installation guide <https://nearl.readthedocs.io/en/latest/installation.html>`_
+for CPU and CUDA builds. The CPU build supports host processing and
+custom CPU features. The following example requires a CUDA build and GPU.
+It downloads the example archive (about 26 MB) on first use with
+``wget`` and extracts it with ``tar``. Use a trusted directory because
+the loader imports the archive's Python index.
 
 .. code-block:: python
 
-  import nearl
-  import nearl.featurizer, nearl.features, nearl.io 
+   import os
 
-  loader = nearl.io.TrajectoryLoader(nearl.get_example_data("/tmp/test")["MINI_TRAJSET"])
-  feat = nearl.featurizer.Featurizer({"dimensions": 32, "lengths":16, "time_window":10})
-  feat.register_feature(nearl.features.Mass(outkey='mass', outfile="/tmp/test.h5", sigma=1.5, cutoff=5.0))
-  feat.register_focus([":ARG"], "mask")
-  feat.register_trajloader(loader)
-  feat.run()
+   import numpy as np
 
+   import nearl
+   from nearl.features import DensityFlow
+   from nearl.featurizer import Featurizer
+   from nearl.io import MemoryWriter, TrajectoryLoader
+
+   data = nearl.get_example_data(os.getenv("NEARL_EXAMPLE_DIR", "nearl_examples"))
+   loader = TrajectoryLoader(data["MINI_TRAJSET"], mask="!:T3P")
+   params = dict(dimensions=32, spacing=0.5, time_window=10, sigma=1.5, cutoff=3.5)
+   writer = MemoryWriter(batch_size=4)
+   engine = Featurizer(params, writer=writer)
+   engine.register_trajloader(loader)
+   engine.register_focus([":LIG"], "mask")
+   engine.register_feature(
+       DensityFlow(selection=":LIG", weight_type="mass", agg="mean", outkey="mass")
+   )
+   engine.run()
+   grids = writer["mass"]
+   assert grids.shape == (10, 32, 32, 32) and np.isfinite(grids).all()
+   print(grids.shape)
+
+Each row contains the ligand's mean mass grid for ten frames. The site
+is centered on the ligand at the start of each window. The 32 samples
+per axis span a 16 Å box at 0.5 Å spacing. For larger trajectories, use
+``iter_batches()`` to avoid retaining all rows. See the
+`multi-channel walkthrough <https://nearl.readthedocs.io/en/latest/quick_start.html>`_
+and `writer guide <https://nearl.readthedocs.io/en/latest/modules_featurizer.html>`_.
 
 Citation
 --------

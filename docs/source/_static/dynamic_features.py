@@ -1,7 +1,11 @@
-# Dynamic features: property density flow and marching observers
-################################################################
+"""Compute and inspect six dynamic channels on a CUDA device."""
+
+import os
+from pathlib import Path
+from tempfile import mkdtemp
 
 import h5py
+import numpy as np
 
 import nearl
 import nearl.features
@@ -14,16 +18,20 @@ FEATURIZER_PARMS = {
     "time_window": 10,  # Number of frames aggregated into one dynamic feature
     "sigma": 1.5,  # Width of the Gaussian used by the density flow
     "cutoff": 3.5,  # Density flow: Gaussian cutoff; observers: observation radius
-    "outfile": "/tmp/dynamic_features.h5",
 }
 
 LIGAND = ":LIG"
 POCKET = "!(:LIG,T3P)"
 
 if __name__ == "__main__":
-    EXAMPLE_DATA = nearl.get_example_data("/tmp/nearl_test")
+    EXAMPLE_DATA = nearl.get_example_data(
+        os.getenv("NEARL_EXAMPLE_DIR", "nearl_examples")
+    )
     loader = nearl.io.TrajectoryLoader(EXAMPLE_DATA["MINI_TRAJSET"], mask="!:T3P")
-    featurizer = nearl.featurizer.Featurizer(FEATURIZER_PARMS)
+    outfile = Path(mkdtemp(prefix="nearl-dynamic-")) / "dynamic_features.h5"
+    featurizer = nearl.featurizer.Featurizer(
+        dict(FEATURIZER_PARMS, outfile=str(outfile))
+    )
 
     featurizer.register_features(
         [
@@ -56,7 +64,7 @@ if __name__ == "__main__":
                 agg="mean",
                 outkey="obs_density_mean",
             ),
-            # How many different atoms an observer ever saw
+            # Largest number of distinct atoms seen in any single frame
             nearl.features.MarchingObservers(
                 selection=LIGAND,
                 obs="distinct_count",
@@ -80,9 +88,12 @@ if __name__ == "__main__":
     featurizer.run()
 
     # Every feature lands in the same HDF5 file under its own outkey
-    with h5py.File(FEATURIZER_PARMS["outfile"], "r") as hdf:
+    print(outfile)
+    with h5py.File(outfile, "r") as hdf:
         keys = [k for k in hdf if k != "featurizer_parms"]
         print(f"\n{'outkey':<20}{'shape':>20}{'min':>10}{'max':>10}")
         for key in sorted(keys):
             arr = hdf[key][:]
+            assert arr.shape == (10, 32, 32, 32)
+            assert np.isfinite(arr).all()
             print(f"{key:<20}{arr.shape!s:>20}{arr.min():>10.3f}{arr.max():>10.3f}")

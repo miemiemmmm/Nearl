@@ -3,13 +3,14 @@
 Dynamic features
 ================
 
-A static feature describes a single snapshot: :class:`Mass <nearl.features.Mass>` or
-:class:`Aromaticity <nearl.features.Aromaticity>` voxelize one frame and stop there.
-A **dynamic feature** describes a *slice* of consecutive frames instead. It transcribes
-every frame in the slice onto the grid and then collapses the time axis, so the result
-has the same shape as a static feature but carries information about how the system moved.
+A static feature such as :class:`Mass <nearl.features.Mass>` or
+:class:`Aromaticity <nearl.features.Aromaticity>` voxelizes one frame.
+A **dynamic feature** describes a *window* of consecutive frames. It
+transcribes every frame onto the grid and then collapses the time axis,
+so the result has the same shape as a static feature but carries
+information about motion.
 
-Nearl provides two of them, and they differ only in what a single frame contributes to the grid:
+Nearl provides two ways to construct the field for a single frame.
 
 - :class:`DensityFlow <nearl.features.DensityFlow>` spreads each atom onto the grid as a
   Gaussian, so a frame becomes a density field.
@@ -20,47 +21,38 @@ Nearl provides two of them, and they differ only in what a single frame contribu
 The two stages
 --------------
 
-Both features run the same pipeline:
+Both features use two stages.
 
-1. **Transcription.** Every frame of the slice becomes a ``[D,D,D]`` grid, so a slice of
-   ``F`` frames becomes an ``[F,D,D,D]`` tensor.
+1. **Transcription.** Every frame of the slice becomes a ``[X,Y,Z]`` grid, so a slice of
+   ``F`` frames becomes an ``[F,X,Y,Z]`` tensor.
 2. **Aggregation.** At each grid point the ``F`` values form a short time series, which the
-   ``agg`` function reduces to a single number. The tensor collapses back to ``[D,D,D]``.
+   ``agg`` function reduces to a single number. The tensor collapses back to ``[X,Y,Z]``.
 
 Because the output shape is unchanged, dynamic and static features can be stacked as
 channels of the same 3D grid.
 
-The slice length ``F`` is the featurizer's ``time_window``:
+The slice length ``F`` is the featurizer's ``time_window``.
 
-.. code-block:: python
+.. literalinclude:: _static/dynamic_features.py
+   :language: python
+   :start-at: FEATURIZER_PARMS =
+   :end-before: LIGAND =
 
-  FEATURIZER_PARMS = {
-    "dimensions": 32,       # D: the grid is 32 x 32 x 32
-    "lengths": 16,          # 16 Angstrom across, so 0.5 A per voxel
-    "time_window": 10,      # F: 10 frames are aggregated into one feature
-    "sigma": 1.5,
-    "cutoff": 3.5,
-    "outfile": "/tmp/dynamic_features.h5",
-  }
-
-Each trajectory is cut into ``n_frames // time_window`` non-overlapping slices, and every
-slice produces one entry per feature. A 101-frame trajectory with ``time_window=10`` yields
-10 slices and ignores the last frame, which the featurizer reports as a warning.
+Each trajectory gives ``n_frames // time_window`` non-overlapping slices.
+Each complete slice produces one entry per focus for every feature.
+A 101-frame trajectory with ``time_window=10`` yields 10 slices and
+ignores the last frame, which the featurizer reports as a warning.
 
 .. tip::
 
-  ``weight_type`` is evaluated **once per trajectory** and the resulting per-atom array is
-  reused for every frame of every slice; the properties that need geometry (aromaticity,
-  hybridization, hydrogen bonding) are perceived from the first frame. Only the coordinates
-  change with time. This keeps expensive perception out of the per-frame loop, but it also
-  means a dynamic feature tracks the *motion* of a fixed per-atom property rather than a
-  property that itself changes over the window.
-
+  Built-in channels normally cache weights once per trajectory. Geometry-dependent
+  properties such as aromaticity are perceived from the first frame. The resulting
+  field tracks the motion of atoms with fixed weights across the window.
 
 Anatomy of a dynamic feature
 ----------------------------
 
-Both features accept the same core arguments:
+Both features accept the following core arguments.
 
 .. list-table::
   :header-rows: 1
@@ -69,8 +61,8 @@ Both features accept the same core arguments:
   * - Argument
     - Meaning
   * - ``selection``
-    - Which atoms contribute, as an Amber-style mask (e.g. ``":LIG"``). Atoms outside the
-      selection are ignored entirely.
+    - Which atoms contribute, as an Amber-style mask (e.g. ``":LIG"``). With ``byres=True``,
+      Nearl expands the selected atoms in the padded box to their whole residues.
   * - ``weight_type``
     - The per-atom number being transcribed. See `Choosing the weight`_.
   * - ``agg``
@@ -81,7 +73,7 @@ Both features accept the same core arguments:
   * - ``sigma``
     - Width of the Gaussian used by ``DensityFlow``. ``MarchingObservers`` does not use it.
   * - ``obs``
-    - ``MarchingObservers`` only: what each observer measures. See `Marching observers`_.
+    - ``MarchingObservers`` only. Sets what each observer measures. See `Marching observers`_.
   * - ``outkey``
     - Name of the dataset written into the featurizer's HDF5 output file.
 
@@ -91,7 +83,7 @@ given once in ``FEATURIZER_PARMS``.
 
 .. note::
 
-  ``selection`` decides *which atoms* are transcribed; :meth:`register_focus
+  ``selection`` decides *which atoms* are transcribed. :meth:`register_focus
   <nearl.featurizer.Featurizer.register_focus>` decides *where the box sits*. Selecting the
   pocket while focusing on the ligand is a common and deliberate combination.
 
@@ -103,8 +95,10 @@ Property density flow
   :width: 800
   :align: center
 
-Each frame is voxelized: every selected atom spreads its weight over the nearby grid points
-as a Gaussian of width ``sigma``, truncated at ``cutoff``. Stacking the frames gives a
+Each selected atom spreads its weight over grid points strictly inside
+``cutoff`` using a Gaussian of width ``sigma``. Nearl normalizes the
+weights over the sampled neighborhood before clipping it to the grid.
+An atom near the boundary can therefore deposit only part of its weight. Stacking the frames gives a
 density field that evolves over the window, and the aggregation asks one question of the
 short time series sitting at each grid point.
 
@@ -135,8 +129,8 @@ Marching observers
   :width: 800
   :align: center
 
-Rather than spreading atoms onto the grid, every grid point becomes a fixed observer with a
-viewing radius of ``cutoff``. In each frame it looks at the selected atoms inside that radius
+Each grid point is a fixed observer with a viewing radius of ``cutoff``
+that includes atoms exactly on the boundary. In each frame it looks at the selected atoms inside that radius
 and reports a single number, chosen with ``obs``. The ``F`` reports are then aggregated like
 any other dynamic feature.
 
@@ -147,14 +141,14 @@ any other dynamic feature.
     selection=":LIG", obs="density", weight_type="mass", agg="mean", outkey="obs_density_mean"
   )
 
-  # The largest number of different ligand atoms an observer ever saw
+  # The largest number of distinct ligand atoms seen in a single frame
   nearl.features.MarchingObservers(
     selection=":LIG", obs="distinct_count", weight_type="atomic_id", agg="max",
     outkey="obs_distinct_max"
   )
 
-Count-based observables ignore the weight, except ``distinct_count``, which treats it as an
-identity:
+The ``existence`` and ``direct_count`` observables ignore weights.
+The ``distinct_count`` observable uses weights as identifiers.
 
 .. list-table::
   :header-rows: 1
@@ -167,10 +161,10 @@ identity:
   * - ``direct_count``
     - How many atoms are within the radius
   * - ``distinct_count``
-    - How many *different* weight values are within the radius; pair it with a discrete
+    - How many *different* weight values are within the radius. Pair it with a discrete
       weight such as ``atomic_id`` or ``residue_id``
 
-Weight-based observables use the weight of every atom they see:
+Weight-based observables use the weight of every atom they see.
 
 .. list-table::
   :header-rows: 1
@@ -193,15 +187,19 @@ Weight-based observables use the weight of every atom they see:
 
 .. note::
 
-  ``distinct_count`` tracks at most 1000 distinct values per observer, and compares
-  continuous weights after rounding to one decimal place. Discrete weights avoid both issues.
+  ``distinct_count`` counts at most 1000 distinct weights per observer
+  per frame, comparing float32 values for equality. Use discrete identifiers
+  that remain distinct after conversion to float32. For weighted distances
+  and centers, choose positive weights to avoid a zero denominator.
+  ``eccentricity`` returns the cutoff for an empty neighborhood or zero
+  total weight.
 
 
 Choosing the weight
 -------------------
 
 The weight is what makes two otherwise identical features describe different chemistry.
-These come from the topology alone and cost almost nothing:
+The following weights use topology information or a constant.
 
 .. list-table::
   :header-rows: 1
@@ -210,9 +208,9 @@ These come from the topology alone and cost almost nothing:
   * - ``weight_type``
     - Per-atom value
   * - ``atomic_id``
-    - The atom's index; an identity rather than a physical quantity
+    - The atom's index in the loaded topology
   * - ``residue_id``
-    - The residue index; the same idea at residue granularity
+    - The residue index in the loaded topology
   * - ``atomic_number``
     - The element's atomic number
   * - ``mass``
@@ -222,10 +220,9 @@ These come from the topology alone and cost almost nothing:
   * - ``electronegativity``
     - Pauling electronegativity
   * - ``hydrophobicity``
-    - Electronegativity difference from carbon, used as a hydrophobicity proxy
+    - Absolute electronegativity difference from carbon, used as a hydrophobicity proxy
   * - ``uniformed``
-    - A constant for every atom, ``1`` by default (pass ``manual_weight`` to change it);
-      gives pure occupancy
+    - A constant for every atom, ``1`` by default (pass ``manual_weight`` to change it)
   * - ``heavy_atom``
     - ``1`` for every non-hydrogen atom
   * - ``backboneness``
@@ -233,10 +230,10 @@ These come from the topology alone and cost almost nothing:
   * - ``sidechainness``
     - ``1`` for everything that is not backbone
   * - ``atom_type``
-    - ``1`` for atoms of one element; requires ``element_type`` (an atomic number)
+    - ``1`` for atoms of one element. Requires ``element_type`` (an atomic number)
 
-These are perceived by OpenBabel. The molecule is built once per trajectory and shared by
-every feature that needs it, so asking for several of them is cheap:
+Open Babel perceives the following properties. Compatible built-in
+features can share chemical perception work.
 
 .. list-table::
   :header-rows: 1
@@ -261,7 +258,7 @@ directions.
 .. warning::
 
   As a dynamic weight, ``partial_charge`` always reads the charges carried by the topology,
-  with both signs kept: the ``charge_type`` and ``keep_sign`` arguments of
+  with both signs kept. The ``charge_type`` and ``keep_sign`` arguments of
   :class:`PartialCharge <nearl.features.PartialCharge>` are not forwarded through
   ``weight_type``. A topology without charges (a PDB, for instance) therefore has nothing to
   offer here, and where charges do exist, positive and negative contributions cancel when
@@ -272,15 +269,15 @@ directions.
 
 .. code-block:: python
 
-  # Count carbons only
+  # Spread unit weights on carbons only
   nearl.features.DensityFlow(
     selection=":LIG", weight_type="atom_type", element_type=6, agg="mean", outkey="df_carbon"
   )
 
   # Give every atom the same weight of 2.5
   nearl.features.MarchingObservers(
-    selection=":LIG", obs="existence", weight_type="uniformed", manual_weight=2.5,
-    agg="mean", outkey="obs_occupancy"
+    selection=":LIG", obs="cumulative_weight", weight_type="uniformed", manual_weight=2.5,
+    agg="mean", outkey="obs_weight_sum"
   )
 
 
@@ -296,11 +293,11 @@ The aggregation turns the ``F`` values at a grid point into the number that is f
   * - ``agg``
     - Reduction over the time window
   * - ``mean``
-    - Average value; where the property sits over the window
+    - Average over the window
   * - ``standard_deviation``
-    - Spread around that average; where the property fluctuates
+    - Square root of the population variance
   * - ``variance``
-    - The squared spread
+    - Mean squared deviation from the mean (divisor ``F``)
   * - ``median``
     - Middle value, less sensitive to a single outlying frame
   * - ``max``
@@ -308,25 +305,26 @@ The aggregation turns the ``F`` values at a grid point into the number that is f
   * - ``min``
     - Smallest value seen in the window
   * - ``information_entropy``
-    - Shannon entropy of a 16-bin histogram of the values; how varied the series is
+    - Shannon entropy in bits using 16 bins over the local range, zero for a constant series
   * - ``drift``
-    - Slope of a least-squares line through the series; a systematic trend rather than noise
+    - Least-squares slope against frame index, zero for a single frame
 
-``mean`` and ``standard_deviation`` answer "where" and "how mobile". ``drift`` answers
-"in which direction", and is the one aggregation that distinguishes a steady approach from a
-symmetric wobble of the same amplitude.
-
+A positive drift means the measured value tends to increase with frame
+index. Divide by the time between sampled frames to express this slope
+per unit time. A nonzero slope alone does not establish a physical cause.
 
 Put it together
 ---------------
 
 The following script registers both dynamic features with several weights and aggregations,
-runs the featurization and prints what landed in the output file.
+runs the featurization and prints a summary of the HDF5 output. Use the CUDA
+environment and example data cache described in :doc:`quick_start`.
 
 .. literalinclude:: _static/dynamic_features.py
   :language: python
 
-Running it produces one entry per frame slice for every feature:
+Example output for the supplied trajectory and one ligand focus follows.
+Exact values can vary with chemical perception and floating-point reductions.
 
 .. code-block:: text
 
@@ -339,7 +337,8 @@ Running it produces one entry per frame slice for every feature:
   obs_rog_drift           (10, 32, 32, 32)    -0.412     0.430
 
 The leading dimension is the number of frame slices, and ``obs_rog_drift`` is negative
-wherever the observed pocket atoms closed in over the window. See :doc:`intro_visual` for
+where the local radius of gyration trends downward. Both atom motion and
+changes in neighborhood membership can contribute. See :doc:`intro_visual` for
 ways to inspect the resulting grids.
 
 .. note::
@@ -350,10 +349,10 @@ ways to inspect the resulting grids.
 Limits to keep in mind
 ----------------------
 
-- The CUDA kernels aggregate at most **512 frames**, so a ``time_window`` above that silently
-  contributes only the first 512 frames of each slice. The featurizer warns when this happens.
-- At most **9999 atoms** per frame are carried into the box; a denser selection is truncated
+- ``Featurizer`` raises ``ValueError`` for windows longer than **65,535 frames**.
+  Device memory can limit the practical window size well before that.
+- At most **9999 atoms** per frame are carried into the box. A denser selection is truncated
   with a warning. Excluding solvent (``mask="!:T3P"`` on the loader, or a ``selection`` that
   omits it) is the usual remedy.
-- A slice in which no selected atom falls inside the box produces zeros, which the featurizer
-  reports in verbose mode. Check the focus definition if a feature comes out empty.
+- In verbose mode, Nearl warns when a frame has no atoms in the box.
+  Check the focus, selection and padding before interpreting empty regions.
