@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed
+- Retire the repository's CASF and MISATO lists, PDBBind tables and
+  machine-specific research scripts. The original [data](https://github.com/miemiemmmm/Nearl/tree/v0.1.0/data)
+  and [scripts](https://github.com/miemiemmmm/Nearl/tree/v0.1.0/scripts)
+  remain available at v0.1.0. See the [pre-cleanup snapshot](https://github.com/miemiemmmm/Nearl/tree/51e1159a07f79f5ec0cd72b0d02464d1ca06f5fe/scripts)
+  for later edits to the MISATO benchmark job.
+- For indexed runs of `scripts/benchmark_dataset.py`, supply a local
+  affinity CSV with `--baseline_map`. The previous relative path still
+  works if you provide the file there. Paired trajectories need no table.
+
 ### Added
 - Expose `ObservableType` and `AggregationType` in `nearl.all_actions` alongside integer IDs.
 
