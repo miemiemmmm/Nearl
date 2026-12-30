@@ -49,6 +49,16 @@ Welcome to Nearl's documentation!
    modules_nearl
 
 
+.. toctree::
+   :maxdepth: 1
+   :caption: Advanced usage
+
+   execution
+   outputs
+   extending
+   performance
+
+
 Indices and tables
 ==================
 

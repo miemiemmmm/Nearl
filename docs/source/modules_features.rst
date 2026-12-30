@@ -45,6 +45,8 @@ No charge model is changed. Custom topologies, existing Python molecules,
 unsupported bindings and ordinary direct feature calls keep the Python path.
 Set ``NEARL_NATIVE_CHEM=0`` to disable the extension.
 
+.. _feature-registration:
+
 Feature plugins
 ~~~~~~~~~~~~~~~
 
@@ -92,6 +94,8 @@ unchanged. Custom queries retain the ordinary lazy path for the whole window.
 
 Run benchmarks/multichannel.py with --pipeline --mixed --float64 to measure
 seven density channels followed by a cumulative-weight observer.
+
+.. _ordered-operators:
 
 Opting into ordered execution
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -150,6 +154,8 @@ representations, including string residue labels, use the reference query. Custo
 writable coordinates. The existing shared query and density environment
 switches retain their meanings.
 
+.. _feature-discovery:
+
 Third-party feature packages
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -181,6 +187,8 @@ A name with competing targets raises ValueError before imports. Conflicting
 class mappings also raise ValueError. Class mappings are staged before publication. Python module
 imports and their side effects, including operator registration, cannot be
 rolled back. A package using entry points need not call ``register_feature``.
+
+.. _native-operators:
 
 Native operator adapters
 ~~~~~~~~~~~~~~~~~~~~~~~~
