@@ -19,8 +19,11 @@ Welcome to Nearl's documentation!
    :caption: Get started
 
    installation
+   migration
+   troubleshooting
    quick_start
    intro_visual
+   science
    intro_dynfeat
 
 .. TODO: Add back this section after the publication of the paper

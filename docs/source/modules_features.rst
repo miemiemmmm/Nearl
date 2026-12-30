@@ -19,6 +19,8 @@ Feature
    :show-inheritance:
 
 
+.. _native-chemistry:
+
 Optional native chemistry
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
