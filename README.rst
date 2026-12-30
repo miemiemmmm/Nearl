@@ -28,6 +28,9 @@ register your own Python features and compiled operators.
 Getting started
 ---------------
 
+Browse the documentation on `Read the Docs <https://nearl.readthedocs.io/en/latest/>`_
+or the `GitHub Pages mirror <https://miemiemmmm.github.io/Nearl/>`_.
+
 Read the `installation guide <https://nearl.readthedocs.io/en/latest/installation.html>`_
 for CPU and CUDA builds. The CPU build supports host processing and
 custom CPU features. For an offline CPU example, follow the
