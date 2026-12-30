@@ -11,6 +11,9 @@ name: Docs
     branches: ["main"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -45,7 +48,7 @@ jobs:
       # -W turns warnings into failures; --keep-going reports all of them
       # instead of stopping at the first.
       - name: Build the HTML documentation
-        run: sphinx-build -b html -W --keep-going docs/source docs/_build/html
+        run: sphinx-build -d docs/_build/doctrees -b html -W --keep-going docs/source docs/_build/html
 
       - name: Upload the rendered documentation
         uses: actions/upload-artifact@v4
@@ -53,3 +56,27 @@ jobs:
           name: docs-html
           path: docs/_build/html
           retention-days: 14
+
+      - name: Package the Sphinx site for GitHub Pages
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: docs/_build/html
+
+  deploy:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - name: Deploy the documentation mirror
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
