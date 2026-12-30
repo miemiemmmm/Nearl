@@ -14,10 +14,12 @@ A CPU build can print ``Could not import all_actions submodule`` during
 import. This is expected when you intentionally skipped CUDA. Check that
 the host extension path still prints.
 
-For a **CPU-only build**, stop here. The CUDA validator expects the compiled
+For a **CPU-only build**, skip the remaining CUDA checks and try
+:doc:`tutorial6` for a first CPU grid. The CUDA validator expects the compiled
 ``all_actions`` module even on a machine without a visible GPU.
 
-For a **CUDA build** on a login node, verify the imports, exported symbols
+For a **CUDA build**, activate the same environment and reload the toolkit
+module or runtime library path in each new shell. On a login node, verify the imports, exported symbols
 and embedded architectures. Device checks can be skipped.
 
 .. code-block:: bash
@@ -33,4 +35,5 @@ DLPackWriter, verify PyTorch independently.
    python -I -m nearl.valid_installation --require-gpu
    python -I -c "import torch; print(torch.ones(1, device='cuda'))"
 
+Continue to :doc:`quick_start` once the GPU checks pass.
 See :doc:`troubleshooting` if a check fails.

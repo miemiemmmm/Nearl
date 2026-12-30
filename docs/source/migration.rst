@@ -17,6 +17,11 @@ Which results need regenerating?
   sampling, clipping near a boundary, strict cutoff comparisons or native
   automatic translation. Native auto-translation centers on the sampled
   lattice and leaves input coordinates unchanged.
+* **Windows longer than 512 frames** need a fresh calculation even for
+  cubic grids. In 0.1.0, DensityFlow and MarchingObservers could reduce
+  only the first 512 frames of each such window. The new implementation
+  uses the complete window up to the 65,535-frame limit, subject to
+  memory and index limits. A 1,000-frame mean can therefore change.
 * Check grid dimensions, weights, kernel parameters and observable and
   aggregation IDs before running a large job. Unsupported IDs now raise
   ``ValueError``. See :doc:`modules_commands` for range limits.
@@ -27,9 +32,16 @@ Preserve a reference run
 Keep imports from ``nearl.features`` and the existing ``outfile`` and
 ``Feature.dump`` workflow for the first comparison. Use a **new output
 path** for each run. Appending new rows to old datasets can conceal
-differences. Set ``producer_threads=1`` in the featurizer configuration
-for predictable trajectory order. For parallel runs, align samples by
-trajectory, first frame and observer before comparing channels.
+differences. On the new build, set ``producer_threads=1`` in the featurizer
+configuration for comparisons using ``outfile``. Multiple producers can
+change row order. Neither the legacy grid datasets nor HDF5Writer record
+the sample identifiers automatically.
+
+For parallel comparisons, use ``MemoryWriter`` and ``iter_batches()`` on the
+new build. Match rows by ``trajectory_ids``, ``frame_indices`` and
+``observer_indices`` against a known reference order. Keep the loader
+and focus lists identical. If the order of an old dataset is unknown,
+regenerate the reference before making row-level comparisons.
 
 To isolate changes in execution, run a second comparison on the new
 build with the following environment settings.

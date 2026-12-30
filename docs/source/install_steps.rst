@@ -26,16 +26,24 @@ CUDA
 
 The Makefile defaults to ``/usr/local/cuda`` and detects the first GPU's
 compute capability with ``nvidia-smi``. If detection fails it defaults to
-``sm_80``. For a known target, set the architecture explicitly. This example
-targets compute capability 8.6. Adjust the toolkit path and target before
-running it.
+``sm_80``. On the GPU node, check the target first.
+
+.. code-block:: bash
+
+   nvidia-smi --query-gpu=name,compute_cap --format=csv
+
+A compute capability of 8.6 corresponds to ``sm_86``. When compiling on
+a different machine, set ``CUDA_COMPUTE_CAPABILITY`` to match the execution
+node. For example, run ``export CUDA_COMPUTE_CAPABILITY=sm_86`` before
+building for an 8.6 device. When compiling on the target GPU node, leave
+it unset for automatic detection. Adapt the toolkit path below or use
+the environment provided by the toolkit module.
 
 .. code-block:: bash
 
    export CUDA_HOME=/usr/local/cuda
    export PATH="$CUDA_HOME/bin:$PATH"
    export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-   export CUDA_COMPUTE_CAPABILITY=sm_86
    nvcc --version && python -m pip install . --no-build-isolation --no-deps
 
 Continue to :doc:`install_valid`. If you change toolkits, Python environments
