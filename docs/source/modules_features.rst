@@ -111,6 +111,10 @@ operators before starting the engine. A missing operator leaves the ordinary
     @register_feature("example.total")
     @FeatureCapabilities("cpu", "example.total", shared_query=True)
     class Total(DynamicFeature):
+        def __init__(self, **options):
+            options.setdefault("outshape", (None,))
+            super().__init__(**options)
+
         def run(self, coords, weights):
             return np.sum(weights, dtype=np.float64)
 
@@ -134,10 +138,14 @@ allows those queries to be collected together. Unrelated features stay in
 order. DLPack output uses the ordinary per-feature path for custom classes.
 
 Capabilities apply only to the decorated class. Subclasses must opt in again.
-Changing query or run methods disables the registered operator. Shared queries
+Changing query or run methods, including inherited implementations reached
+through super(), disables the registered operator. Producer-specific query
+overrides also disable it for that batch. Shared queries
 are independent of operator registration. Use ``@FeatureCapabilities(shared_query=True)``
 only on a dynamic feature inheriting an unmodified built-in query. All features
 in the window must qualify. Geometry, selection, residue expansion and atom
-limits still have to match within a group. Custom consumers receive private
+limits still have to match within a group. Use one-dimensional integer residue
+IDs safely convertible to NumPy intp and boolean selection masks. Other
+representations, including string residue labels, use the reference query. Custom consumers receive private
 writable coordinates. The existing shared query and density environment
 switches retain their meanings.

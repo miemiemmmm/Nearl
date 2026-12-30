@@ -10,7 +10,7 @@ import numpy as np
 
 from . import commands, features
 from ._defaults import enabled
-from .backends import _contract, _inherits_dynamic_query
+from .backends import _contract, _query_unchanged
 from .features import _BUILTIN_QUERIES, _BUILTIN_RUNS
 from .profiling import nvtx_range
 
@@ -101,10 +101,7 @@ def _standard_query(feat):
         return True
     contract = _contract(cls)
     return (
-        contract is not None
-        and contract[0].shared_query
-        and cls.query is contract[1]
-        and _inherits_dynamic_query(cls)
+        contract is not None and contract.spec.shared_query and _query_unchanged(feat)
     )
 
 
@@ -120,7 +117,19 @@ def _groups(features, top):
             or feat.center is None
             or feat.lengths is None
             or feat.padding is None
-            or len(feat.resids) != top.n_atoms
+            # The native gather converts residues to intp, even without byres.
+            # Keep custom labels on the reference path to preserve equality.
+            or not isinstance(feat.resids, np.ndarray)
+            or feat.resids.shape != (top.n_atoms,)
+            or not np.can_cast(feat.resids.dtype, np.intp, casting="safe")
+            or (
+                feat.selection is not None
+                and (
+                    not isinstance(feat.selected, np.ndarray)
+                    or feat.selected.dtype != np.bool_
+                    or feat.selected.shape != (top.n_atoms,)
+                )
+            )
             or np.shape(feat.cached_array) != (top.n_atoms,)
         ):
             return {}

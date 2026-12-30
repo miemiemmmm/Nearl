@@ -1,7 +1,7 @@
 """Explicit, exact-class opt-in to query sharing and ordered operators."""
 
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 from .features import _BUILTIN_QUERIES, DynamicFeature, Feature
 
@@ -21,6 +21,20 @@ def _inherits_dynamic_query(cls):
         if base not in _BUILTIN_QUERIES and "query" in vars(base):
             return False
     return False
+
+
+_MISSING = object()
+
+
+def _implementations(cls, name):
+    # A wrapper can stay unchanged while a method reached via super() changes.
+    return tuple(vars(base).get(name, _MISSING) for base in cls.__mro__)
+
+
+class _Contract(NamedTuple):
+    spec: "FeatureCapabilities"
+    query: tuple
+    run: tuple
 
 
 @dataclass(frozen=True)
@@ -45,7 +59,9 @@ class FeatureCapabilities:
             raise TypeError("Shared queries require an inherited dynamic query")
         if "_nearl_contract" in vars(cls):
             raise ValueError("Capabilities already declared")
-        cls._nearl_contract = (self, cls.query, cls.run)
+        cls._nearl_contract = _Contract(
+            self, _implementations(cls, "query"), _implementations(cls, "run")
+        )
         return cls
 
 
@@ -65,14 +81,27 @@ class _Operator:
     device: Optional[Callable] = None
 
 
+def _matches(feature, name, original):
+    if name in vars(feature):
+        return False
+    bases = type(feature).__mro__
+    return len(bases) == len(original) and all(
+        vars(base).get(name, _MISSING) is method
+        for base, method in zip(bases, original)
+    )
+
+
+def _query_unchanged(feature):
+    contract = _contract(type(feature))
+    return contract is not None and _matches(feature, "query", contract.query)
+
+
 def _unchanged(feature):
     contract = _contract(type(feature))
     return (
         contract is not None
-        and "run" not in vars(feature)
-        and "query" not in vars(feature)
-        and type(feature).query is contract[1]
-        and type(feature).run is contract[2]
+        and _matches(feature, "query", contract.query)
+        and _matches(feature, "run", contract.run)
     )
 
 
@@ -121,7 +150,7 @@ class BackendRegistry:
         contract = _contract(type(feature))
         if contract is None:
             return None
-        spec = contract[0]
+        spec = contract.spec
         return self._operators.get((spec.backend, spec.operation))
 
 

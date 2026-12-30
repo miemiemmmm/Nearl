@@ -1060,7 +1060,7 @@ class Featurizer:
         """
         team = QueryTeam(producer_count)
         try:
-            plan = ExecutionPlan(self.FEATURESPACE)
+            plan = ExecutionPlan(self.FEATURESPACE, producers=worker.features)
             for tid in traj_indices:
                 tid = int(tid)
                 # Attach the trajectory and compute its frame slices

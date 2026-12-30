@@ -97,6 +97,61 @@ def test_invalid_capability_contract():
         FeatureCapabilities("cpu")
 
 
+@pytest.mark.parametrize("method", ["query", "run"])
+def test_operator_rechecks_delegated_methods(monkeypatch, method):
+    registry = BackendRegistry()
+
+    class Base(Plain):
+        def query(self):
+            return (4,)
+
+    @FeatureCapabilities("cpu", "test.delegated")
+    class Descriptor(Base):
+        def query(self):
+            return super().query()
+
+        def run(self, value):
+            return super().run(value)
+
+    @registry.register("cpu", "test.delegated")
+    def compute(batch):
+        pytest.fail("delegated hook was replaced")
+
+    feature = Descriptor()
+    plan = ExecutionPlan([feature], registry)
+    if method == "query":
+        monkeypatch.setattr(Base, "query", lambda self: (14,))
+    tasks = list(plan.tasks([feature.query()]))
+    if method == "run":
+        monkeypatch.setattr(Base, "run", lambda self, v: v + 10)
+    outputs = []
+    execute(tasks, lambda f, result: outputs.append(result))
+    assert outputs == [14]
+
+
+def test_query_override_that_restores_itself():
+    registry = BackendRegistry()
+
+    @FeatureCapabilities("cpu", "test.once")
+    class Descriptor(Plain):
+        def query(self):
+            return (1,)
+
+    @registry.register("cpu", "test.once")
+    def compute(batch):
+        pytest.fail("the producer override ran")
+
+    feature = Descriptor()
+
+    def override():
+        del feature.query
+        return (3,)
+
+    feature.query = override
+    plan = ExecutionPlan([feature], registry)
+    assert _run(plan, (f.query() for f in [feature])) == [3]
+
+
 def test_single_channel_operator_and_device_fallback():
     registry = BackendRegistry()
     calls = []

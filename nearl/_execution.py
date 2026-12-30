@@ -4,7 +4,7 @@ from itertools import groupby, islice
 from typing import NamedTuple
 
 from ._builtin_backends import builtin_operators
-from .backends import _Operator, backends
+from .backends import _Operator, _query_unchanged, backends
 from .profiling import nvtx_range
 
 
@@ -14,8 +14,9 @@ class _Batch(NamedTuple):
 
 
 class ExecutionPlan:
-    def __init__(self, features, registry=backends):
+    def __init__(self, features, registry=backends, *, producers=None):
         self.features = features
+        self.producers = features if producers is None else producers
         self.ranges = []
         builtins = builtin_operators()
         operators = (builtins.get(type(f)) or registry.resolve(f) for f in features)
@@ -41,10 +42,29 @@ class ExecutionPlan:
             if operator.prepare is not None and not isinstance(row, list):
                 continue
             yield from islice(pairs, start - index)
-            group = tuple(islice(pairs, stop - start))
+            if operator.prepare is not None:
+                group = tuple(islice(pairs, stop - start))
+                eligible = len(group) == stop - start and operator.prepare(group)
+            else:
+                # A worker's cache may install an instance query on its clone.
+                # Check immediately before advancing each lazy query, even if
+                # that query restores the original method before returning.
+                eligible = True
+                items = []
+                for i, producer in enumerate(self.producers[start:stop], start):
+                    eligible = (
+                        eligible
+                        and type(producer) is type(self.features[i])
+                        and _query_unchanged(producer)
+                    )
+                    pair = next(pairs, None)
+                    if pair is None:
+                        break
+                    items.append(pair)
+                group = tuple(items)
             if len(group) != stop - start:
                 raise ValueError("Missing query results for planned channels")
-            if operator.prepare is not None and not operator.prepare(group):
+            if not eligible:
                 yield from group
             else:
                 yield _Batch(operator, group)

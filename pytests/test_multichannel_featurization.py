@@ -1226,3 +1226,65 @@ def test_shared_plugin_ignores_initial_mask_without_selection(reverse):
     for coords, weights in row:
         np.testing.assert_array_equal(coords, expected[0])
         np.testing.assert_array_equal(weights, expected[1])
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("focused", [False, True])
+def test_operator_checks_producer_query(monkeypatch, threads, focused):
+    from nearl.backends import FeatureCapabilities, backends
+    from nearl.io import MemoryWriter
+
+    monkeypatch.setattr(backends, "_operators", {})
+
+    @FeatureCapabilities("cpu", "test.clone")
+    class Descriptor(Feature):
+        def cache(self, traj):
+            if self.outkey == "modified":
+                self.query = lambda *args: (np.array([1, 2]),)
+
+        def query(self, *args):
+            return (np.array([1]),)
+
+        def run(self, values):
+            return values.sum()
+
+    @backends.register("cpu", "test.clone", max_channels=2)
+    def compute(batch):
+        # The original query guarantees exactly one element.
+        return [v[0] for _, (v,) in batch]
+
+    writer = MemoryWriter(batch_size=3)
+    channels = {k: Descriptor(outkey=k) for k in ("plain", "modified")}
+    engine = _pipeline(channels, threads=threads, writer=writer)
+    if not focused:
+        engine.FOCALPOINTS_PROTOTYPE = None
+    engine.run()
+    np.testing.assert_array_equal(writer["modified"], 3)
+    np.testing.assert_array_equal(writer["plain"], 1)
+
+
+@pytest.mark.parametrize(
+    "labels", [["1", "01", "2", "02", "3"], ["A:1", "B:1", "C", "D", "E"]]
+)
+def test_shared_plugin_preserves_residue_identifiers(labels):
+    from nearl._shared import query_window
+    from nearl.backends import FeatureCapabilities
+
+    @FeatureCapabilities(shared_query=True)
+    class Descriptor(DensityFlow):
+        def cache(self, traj):
+            super().cache(traj)
+            self.resids = np.array(labels)
+
+    traj = _Trajectory("a", "a")
+    channels = [
+        Descriptor(weight_type="atomic_number", byres=True, outkey=str(i))
+        for i in range(2)
+    ]
+    _pipeline(dict(enumerate(channels)))
+    for f in channels:
+        f.cache(traj)
+    row = next(query_window(channels, traj.top, traj.xyz[:1], FOCI))
+    for coords, weights in row:
+        np.testing.assert_array_equal(weights, [6, 7, 16])
+        assert coords.shape == (1, 3, 3)
