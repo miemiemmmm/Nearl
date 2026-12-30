@@ -45,6 +45,8 @@ For more details, please refer to the `documentation <https://nearl.readthedocs.
 Citation
 --------
 
+.. begin-citation
+
 If Nearl contributes to your work, please cite the following article:
 
   Zhang, Y. and Vitalis, A. (2025). Nearl: extracting dynamic features from molecular
@@ -68,6 +70,8 @@ If Nearl contributes to your work, please cite the following article:
     month = may
   }
 
+
+.. end-citation
 
 License
 -------

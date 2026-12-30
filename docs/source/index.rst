@@ -30,6 +30,7 @@ Welcome to Nearl's documentation!
    representations
    intro_dynfeat
    science
+   citation
 
 .. TODO: Add back this section after the publication of the paper
 .. tutorial3
