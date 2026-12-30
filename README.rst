@@ -9,8 +9,8 @@ and trajectories into 3D feature grids for machine learning. Center a grid
 on a binding site, choose which atoms contribute and compare snapshots
 with changes over a time window.
 
-What can I compute?
--------------------
+Feature Representations
+-----------------------
 
 * **Static features** map properties such as mass onto a grid for one frame.
 * **DensityFlow** reduces a series of per-frame grids to a statistic at each point.
