@@ -141,6 +141,6 @@ if __name__ == "__main__":
   Benchmarking the data extraction speed of the HDF5 dataset.
 
   Example:
-    python /MieT5/Nearl/scripts/benchmark_datafile.py -f MisatoOutput3.h5 -b 64 -t prot_NCount_obs%prot_OCount_obs -l label_pcdt
+    python scripts/benchmark_datafile.py -f MisatoOutput3.h5 -b 64 -t prot_NCount_obs%prot_OCount_obs -l label_pcdt
   """
     console_interface()

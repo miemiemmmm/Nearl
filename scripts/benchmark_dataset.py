@@ -128,7 +128,10 @@ def parser():
         "--baseline_map",
         type=str,
         default="data/PDBBind_general_v2020.csv",
-        help="Path to the PDBBind baseline CSV used for the LabelAffinity feature",
+        help=(
+            "Indexed mode needs a user-supplied CSV with pdbcode and pK columns. "
+            "Defaults to %(default)s if available. Paired mode ignores this option."
+        ),
     )
     parser.add_argument("--task_nr", type=int, default=1, help="The task number to run")
     parser.add_argument(
@@ -150,6 +153,14 @@ def parser():
     args = parser.parse_args()
     if not os.path.exists(args.output_dir):
         raise FileNotFoundError(f"Output directory {args.output_dir} does not exist")
+    if args.trajlist_format == "indexed":
+        if not args.database_dir:
+            parser.error("--database_dir is required for --trajlist_format indexed")
+        if not os.path.isfile(args.baseline_map):
+            parser.error(
+                f"Affinity table not found: {args.baseline_map}. "
+                "Pass --baseline_map with a CSV containing pdbcode and pK columns."
+            )
     return args
 
 
@@ -179,7 +190,7 @@ def get_trajlist_paired(trajlist_file):
 # The "prot" variants select the protein (all atoms except :MOL).
 # ---------------------------------------------------------------------------
 FEATURE_TYPES = {
-    "mass": "Mass only (static, CPU-side)",
+    "mass": "Mass only (static, GPU)",
     "mo": "MarchingObservers only (dynamic, GPU)",
     "pdf": "DensityFlow only (dynamic, GPU)",
     "mass_prot": "Mass on the protein (selection='!:MOL')",
@@ -244,10 +255,6 @@ def get_features(sigma, feature_type):
 
 
 if __name__ == "__main__":
-    """
-  Usage:
-  python3 /MieT5/Nearl/scripts/benchmark_dataset.py -f /MieT5/Nearl/data/casf2016_test.txt -o /tmp/ -t pdf -d 32 -m /Matter/misato_database/ -c 2.5 -s 1.5
-  """
     nearl.update_config(
         verbose=False,
         debug=False,
@@ -295,8 +302,6 @@ if __name__ == "__main__":
         trajtype = Trajectory
         default_focus = ":LIG"
     else:
-        if not database_dir:
-            raise ValueError("--database_dir is required for --trajlist_format indexed")
         trajlists = get_trajlist_indexed(training_set, database_dir)
         trajtype = MisatoTraj
         default_focus = ":MOL"
@@ -304,16 +309,8 @@ if __name__ == "__main__":
     trajids = [i[0] for i in trajlists]
     print(f"Total number of trajectories {trajlists.__len__()}")
 
-    ##############################################################
     np.random.seed(0)
     np.random.shuffle(trajlists)
-    #  ['6p85' '/Matter/misato_database/']
-    #  ['3u6h' '/Matter/misato_database/']
-    #  ['2wcx' '/Matter/misato_database/']
-    #  ['2qwe' '/Matter/misato_database/']
-    #  ['6rih' '/Matter/misato_database/']
-    # trajlists, trajids = trajlists[:100], trajids[:100]   # TODO: Remove this line for production run
-    ##############################################################
     loader = nearl.io.TrajectoryLoader(
         trajlists, trajtype=trajtype, superpose=True, trajid=trajids
     )
@@ -331,7 +328,6 @@ if __name__ == "__main__":
         features["pk_original"] = nearl.features.LabelAffinity(
             baseline_map=args.get("baseline_map"), outkey="pk_original"
         )
-    # features["label_pcdt"] = nearl.features.LabelPCDT(selection=":MOL", baseline_map="/MieT5/Nearl/data/PDBBind_general_v2020.csv", outkey="label_pcdt")
     print(f"There are {len(features)} features registered: {features.keys()}")
 
     feat.register_features(features)

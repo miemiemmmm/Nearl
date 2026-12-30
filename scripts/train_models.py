@@ -28,7 +28,6 @@ COLORS = [
     "#f781bf",
 ]
 
-# writer = SummaryWriter("/Matter/nearl_tensorboard")
 tensorboard_writer = None
 
 OPTIMIZERS = {
