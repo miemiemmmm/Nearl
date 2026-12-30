@@ -1,42 +1,36 @@
-:orphan:
+Map each trajectory to a custom site
+====================================
 
-Manual focus parser
-===================
+A site defined by atom indices can silently move when a different topology
+reorders the atoms. The ``json`` mode lets you compute a separate group of
+indices for each trajectory before featurization. It produces one center per
+complete time window, using the first frame as in :doc:`tutorial3`.
 
-.. code-block:: python
+Build an index map
+------------------
 
-  TO BE ADDED
+The following two PDB files contain the same ligand and water in reverse
+order. This example uses a mask to generate the index groups. If you use
+indices from an external annotation, verify that they match the topology
+**after** any filtering. Use a nonempty list of zero-based positions for each
+key. PDB atom serial numbers can differ from these positions.
 
-.. If the built-in focus parser does not meet your needs, you could define your own focus parser. 
-.. The following is an example to read a standalone json file recording the atom indices of the structure of interest. 
+Run ``python tutorial4_json_focus.py`` after downloading the script below.
 
-.. # Initialize the proper shaped array to store the focal points
+.. literalinclude:: _static/tutorial4_json_focus.py
+   :language: python
 
-.. # There has to be three dimensions: number of frame slices, number of focal points, and 3
+:download:`Download the JSON focus example <_static/tutorial4_json_focus.py>`
 
-.. .. code-block:: python
+Verify the mapping
+------------------
 
-..   def manual_focal_parser(traj): 
-..     # The reference json file to map the indices to track
-..     ligandmap = "/MieT5/Nearl/data/misato_ligand_indices.json"
-..     # The sliding time window has to match the one put in the featurizer
-..     timewindow = 10
-..     with open(ligandmap, "r") as f:
-..       LIGAND_INDICE_MAP = json.load(f)
-..       ligand_indices = np.array(LIGAND_INDICE_MAP[traj.identity.upper()])
-..     FOCALPOINTS = np.full((traj.n_frames // timewindow, 1, 3), 99999, dtype=np.float32)
-..     for i in range(traj.n_frames // timewindow):
-..       FOCALPOINTS[i] = np.mean(traj.xyz[i*timewindow][ligand_indices], axis=0)
-..     return FOCALPOINTS
+The JSON file contains ``{"sitea": [0], "siteb": [1]}``. The selected atom
+changes index, yet both centers are ``[3, 1, 0]`` in angstroms.
 
-.. To use the manually defined focal point parser, you need to register that function to the featurizer
-
-.. .. code-block:: python
-
-..   feat.register_focus(manual_focal_parser, "function")
-
-
-
-.. TODO
-.. Add the tutorial index when appropriate
-.. Add script download link when appropriate
+Nearl looks up ``utils.get_pdbcode(traj.identity)``, which lowercases the
+identity and applies known PDB code replacements. When using a loader, check
+the identity on the loaded trajectory itself. It may be a full file path.
+Check for missing keys and collisions after normalization. Keep the JSON
+file accessible throughout ``run()``, as the engine reads it while processing
+each trajectory.

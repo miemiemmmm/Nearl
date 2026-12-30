@@ -1,87 +1,70 @@
+"""Generate one RF-Score-style contact vector per complete ten-frame window."""
+
+import os
+from pathlib import Path
+from tempfile import mkdtemp
+
+import h5py
 import numpy as np
 from scipy.spatial import KDTree
 
 import nearl
-import nearl.featurizer
-import nearl.io
 from nearl.features import Feature
+from nearl.featurizer import Featurizer
+from nearl.io import TrajectoryLoader
 
-# Result is a 4*9 (36 dimensions) contact map
-# Rows (protein)   : C, N, O, S
-# Columns (ligand) : C, N, O, F, P, S, Cl, Br, I
-PROT_MAP = {6: 0, 7: 1, 8: 2, 16: 3}
-LIG_MAP = {6: 0, 7: 1, 8: 2, 9: 3, 15: 4, 16: 5, 17: 6, 35: 7, 53: 8}
+# Rows are receptor elements C, N, O, S. Columns are C, N, O, F, P, S, Cl, Br, I.
+RECEPTOR = (6, 7, 8, 16)
+LIGAND = (6, 7, 8, 9, 15, 16, 17, 35, 53)
 
 
 class RFScoreFeat(Feature):
-    def __init__(self, moiety_of_interest, cutoff, **kwargs):
-        super().__init__(outshape=[None, 36], **kwargs)
-        self.moi = moiety_of_interest
-        self.cutoff = cutoff
+    def __init__(self, ligand, cutoff, **kwargs):
+        super().__init__(cutoff=cutoff, outshape=(None, 36), **kwargs)
+        self.ligand = ligand
 
     def cache(self, trajectory):
         super().cache(trajectory)
-        # Build the map of parts of interest and the counterpart
-        self.idx_interest = trajectory.top.select(
-            self.moi
-        )  # The indices of the moiety of interest
-        self.idx_counterpart = np.setdiff1d(
-            np.arange(trajectory.top.n_atoms), self.idx_interest
+        self.ligand_ids = trajectory.top.select(self.ligand)
+        self.receptor_ids = np.setdiff1d(
+            np.arange(trajectory.top.n_atoms), self.ligand_ids
         )
-        self.atom_numbers = np.array(
-            [i.atomic_number for i in trajectory.top.atoms], dtype=int
-        )
-
-        # Construct a hashmap for fast lookup of all possible contacts
-        self.idx_hashmap = {}
-        for p, p_idx in PROT_MAP.items():
-            for lig, lig_idx in LIG_MAP.items():
-                self.idx_hashmap[f"{p}_{lig}"] = (p_idx, lig_idx)
 
     def query(self, topology, frame_coords, focal_point):
-        return (frame_coords,)
+        # The consumer needs both positions and elements from this trajectory.
+        frame = frame_coords[0]
+        return (
+            frame[self.receptor_ids],
+            frame[self.ligand_ids],
+            self.atomic_numbers[self.receptor_ids],
+            self.atomic_numbers[self.ligand_ids],
+        )
 
-    def run(self, coords):
-        # Build a kd-tree for the counterpart coordinates
-        kd_tree = KDTree(coords[0][self.idx_counterpart])
-        # Initialize the feature vector
-        rf_feature = np.zeros((4, 9), dtype=int)
-
-        # Process atoms in the moiety of interest
-        for idx in self.idx_interest:
-            atom_number = self.atom_numbers[idx]
-            atom_crd = coords[0][idx]
-            inner_idxs = kd_tree.query_ball_point(atom_crd, self.cutoff)
-            counterpart_indices = self.idx_counterpart[inner_idxs]
-            for idx_prot in counterpart_indices:
-                iidx = self.idx_hashmap.get(
-                    f"{self.atom_numbers[idx_prot]}_{atom_number}", None
-                )
-                if iidx is not None:
-                    rf_feature[iidx] += 1
-        return rf_feature.reshape(-1)
+    def run(self, receptor_xyz, ligand_xyz, receptor_z, ligand_z):
+        tree = KDTree(receptor_xyz)
+        neighbors = tree.query_ball_point(ligand_xyz, self.cutoff)
+        counts = np.zeros((4, 9), dtype=np.int32)
+        for element, indices in zip(ligand_z, neighbors):
+            if element in LIGAND:
+                for other in receptor_z[indices]:
+                    if other in RECEPTOR:
+                        counts[RECEPTOR.index(other), LIGAND.index(element)] += 1
+        return counts.ravel()
 
 
-EXAMPLE_DATA = nearl.get_example_data("/tmp/nearl_test")
+if __name__ == "__main__":
+    data = nearl.get_example_data(os.getenv("NEARL_EXAMPLE_DIR", "nearl_examples"))
+    loader = TrajectoryLoader(data["MINI_TRAJSET"], mask="!:T3P")
+    outfile = Path(mkdtemp(prefix="nearl-contacts-")) / "contacts.h5"
+    engine = Featurizer({"time_window": 10, "outfile": str(outfile)})
+    engine.register_feature(RFScoreFeat(":LIG", 5.5, outkey="contacts"))
+    engine.register_trajloader(loader)
+    engine.register_focus([":LIG"], "mask")
+    engine.run()
 
-# Initialize the trajectory loader and featurizer
-loader = nearl.io.TrajectoryLoader(EXAMPLE_DATA["MINI_TRAJSET"])
-featurizer = nearl.featurizer.Featurizer(
-    {
-        "time_window": 10,
-        "outfile": "/tmp/rf_data.h5",
-    }
-)
-
-# Register the feature and start the featurization
-featurizer.register_feature(RFScoreFeat(":LIG", 5.5, outkey="rf_feature"))
-featurizer.register_trajloader(loader)
-featurizer.register_focus([":LIG"], "mask")
-featurizer.run()
-
-
-import h5py
-
-with h5py.File("/tmp/rf_data.h5", "r") as hdf:
-    x_train = hdf["rf_feature"][:]
-    print(x_train.shape)
+    with h5py.File(outfile, "r") as hdf:
+        contacts = hdf["contacts"][:]
+        assert contacts.shape == (10, 36)
+        assert np.all(contacts >= 0) and contacts.sum() > 0
+        print(outfile, contacts.shape)
+        print(contacts[0].reshape(4, 9))
