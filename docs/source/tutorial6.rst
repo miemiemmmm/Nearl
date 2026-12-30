@@ -1,86 +1,49 @@
-:orphan:
+Batch single-frame PDB files into HDF5
+======================================
 
-Batch PDB structure loading
-==============================
-Since meaningful large-scale MD trajectories are not always easily accessible, 
-Nearl provides a way to use static structures for the generation of various pre-defined static features. 
-In this tutorial, we will go through the steps to use the static structures (like PDBBind dataset) for the generation of static features. 
+Treat each single-frame PDB as a trajectory with ``time_window=1``. Give
+``TrajectoryLoader`` one tuple per file. The trailing comma in
+``(str(path),)`` makes it a one-element tuple. Each structure here has one
+ligand focus and produces one row per channel.
 
+Choose the grid calculation
+---------------------------
 
+The downloadable example writes two tiny PDB files and an HDF5 file in a
+temporary directory. Run it from the download directory with Nearl installed.
 
-Load PDB structures
--------------------
+.. code-block:: console
 
-There are 100 protein-ligand complexes from PDBBind dataset for demonstration purposes.
-:func:`nearl.get_example_data` downloads them and returns their paths under the ``MINI_PDBSET`` key.
-In Nearl, each static structure are treated as a trajectory with only one frame.
-If this is the case, you only needs to load that these PDB files for trajectory initialization.
+   $ python static_pdb_featurization.py
 
-.. code-block:: python
+The default CPU example uses Nearl's compiled host extension for the spatial
+query. A custom ``BinnedMass`` then assigns the entire mass of each atom to
+one grid bin. For the built-in Gaussian ``Mass`` feature, use a CUDA build
+and a visible GPU.
 
-  import nearl
-  import nearl.features
-  import nearl.featurizer
-  import nearl.io
+.. code-block:: console
 
-  # Get the example data and make up the list of tuple with the PDB files
-  EXAMPLE_DATA = nearl.get_example_data("/tmp/nearl_test")
-  trajs = [(i,) for i in EXAMPLE_DATA["MINI_PDBSET"]]
-  loader = nearl.io.TrajectoryLoader(trajs)
+   $ python static_pdb_featurization.py --cuda
 
-  # The protein and ligands are combined and ligands are named as LIG
-  for traj in loader:
-    print(traj.top.select(":LIG"))
+The two calculations have different spatial distributions. Use the same
+choice during training and inference.
 
+.. literalinclude:: _static/static_pdb_featurization.py
+   :language: python
 
-Initialize the featurizer
--------------------------
+:download:`Download the batch PDB example <_static/static_pdb_featurization.py>`
 
-The following code use the featurizer parameters like in the :ref:`Quick Start <ref_quick_start_featurizer>` section. 
-The major difference between this example and the previous one is that the `time_window` parameter is set to 1. 
-This correctly leads the featurizer to treat the static structures as a trajectory with only one frame.
+Inspect the output
+------------------
 
-.. code-block:: python
+Each dataset has shape ``(2, 9, 9, 9)``. With 1 Å spacing the central ligand
+peaks at ``(4, 4, 4)`` in both structures. The alanine carbon lies 2 Å to
+either side of the ligand and peaks at x indices 2 and 6. One producer keeps
+these rows in loader order. The CPU check also verifies the mass of one
+carbon per channel per structure.
 
-  FEATURIZER_PARMS = {
-    "dimensions": 32,       # Dimension of the 3D grid
-    "lengths": 16,          # Length of the 3D grid in Angstrom, it yields 0.5 resolution
-    "time_window": 1,       # !! Number of frames has to be 1 when using static structures
-    "sigma": 1.5,
-    "cutoff": 3.5,
-    "outfile": "/tmp/features.h5",
-  }
-  featurizer = nearl.featurizer.Featurizer(FEATURIZER_PARMS)
-
-
-Register features and run
--------------------------
-
-
-.. code-block:: python
-
-  # Register two simple features
-  featurizer.register_feature(nearl.features.Mass(selection=":LIG", outkey="lig_annotation"))
-  featurizer.register_feature(nearl.features.Mass(selection="!:LIG,T3P", outkey="prot_annotation"))  # Append another feature
-
-  # Register the trajectory loader, focus and run the featurization
-  featurizer.register_trajloader(loader)  # Register the trajectory loader in the first step
-  featurizer.register_focus([":LIG"], "mask")  # focus on the ligand
-  featurizer.run()
-  
-
-.. Result visualization
-.. --------------------
-
-.. .. code-block:: bash 
-
-..   pass
-
-
-.. note::
-
-  :download:`Download Python source code for local execution <_static/static_pdb_featurization.py>`
-
-.. TODO
-.. Add the tutorial index when appropriate
-.. Add script download link when appropriate
+To keep the results, set ``output`` to a new path outside the temporary
+directory. The HDF5 writer appends to compatible existing datasets.
+Replace the generated paths with your own files and check both the focus
+mask and the feature selections against their residue names. For a training
+example using the same channel layout, see :doc:`tutorial5`.
