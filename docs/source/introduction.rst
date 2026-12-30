@@ -12,6 +12,15 @@ sample. A mass grid and an occupancy grid can therefore describe the same
 pocket at the same locations. See :doc:`representations` for how to
 interpret their values.
 
-Follow :doc:`installation` to choose a CPU or CUDA build. The CUDA
-:doc:`quick_start` walks through loading a trajectory, registering
-features and checking the resulting HDF5 datasets.
+Choosing a tutorial
+-------------------
+
+Follow :doc:`installation` to select a CPU or CUDA build that matches
+this documentation. Development builds may report the previous release number.
+
+* **CPU** — :doc:`tutorial6` generates two PDB files locally and verifies
+  the positions of two mass peaks in the HDF5 output.
+* **CUDA** — :doc:`quick_start` uses an example trajectory to compute eight
+  channels over ten time windows. For batch streaming, see :doc:`modules_featurizer`.
+* **Model training** — :doc:`tutorial5` uses synthetic grids to test a
+  PyTorch training loop on the CPU without trajectory files.
