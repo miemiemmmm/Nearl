@@ -1067,3 +1067,86 @@ def test_single_channel_ignores_unused_worker_setting(monkeypatch):
     monkeypatch.setattr(DensityFlow, "run", lambda *args: np.zeros((8, 8, 8)))
     monkeypatch.setattr(DensityFlow, "dump", lambda *args: None)
     _pipeline({"element": _channels()["element"]}, systems=("a",)).run()
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_opted_in_shared_plugin(monkeypatch, threads):
+    from nearl.backends import FeatureCapabilities
+
+    @FeatureCapabilities(shared_query=True)
+    class Descriptor(DensityFlow):
+        def run(self, coords, weights):
+            received.append((coords.copy(), weights.copy()))
+            coords.fill(-1)
+            return np.zeros((8, 8, 8), np.float32)
+
+        def dump(self, result):
+            pass
+
+    monkeypatch.setenv("NEARL_SHARED_QUERY", "1")
+    channels = {
+        str(i): Descriptor(
+            weight_type="atomic_number", outkey=str(i), selection=[0, 2], byres=True
+        )
+        for i in range(2)
+    }
+    received = []
+    from nearl import commands
+
+    original = commands.host_actions.query_observers
+    observed = []
+
+    def spy(*args):
+        observed.append(args[5].shape[0])
+        return original(*args)
+
+    monkeypatch.setattr(commands.host_actions, "query_observers", spy)
+    _pipeline(channels, threads=threads).run()
+    assert observed and set(observed) == {2}
+    expected = [_reference("expanded", *sample) for sample in _samples(("a", "b"))]
+
+    def signature(pair):
+        return tuple(a.tobytes() for a in pair)
+
+    for offset in range(2):
+        assert sorted(map(signature, received[offset::2])) == sorted(
+            map(signature, expected)
+        )
+
+    def fail(*args):
+        raise RuntimeError("plugin query override")
+
+    monkeypatch.setattr(Descriptor, "query", fail)
+    with pytest.raises(RuntimeError, match="plugin query override"):
+        _pipeline(channels, threads=threads).run()
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("focused", [False, True])
+def test_plugin_operator_pipeline(monkeypatch, threads, focused):
+    from nearl.backends import FeatureCapabilities, backends
+    from nearl.io import MemoryWriter
+
+    monkeypatch.setattr(backends, "_operators", {})
+
+    @FeatureCapabilities("cpu", "test.weights")
+    class Descriptor(Feature):
+        def query(self, top, frames, focus):
+            return (int(self.outkey), top.atoms[0].atomic_number)
+
+        def run(self, *args):
+            pytest.fail("operator should handle this sample")
+
+    @backends.register("cpu", "test.weights", min_channels=2, max_channels=2)
+    def compute(batch):
+        return [z + i for _, (i, z) in batch]
+
+    writer = MemoryWriter(batch_size=3)
+    channels = {str(i): Descriptor(outkey=str(i)) for i in range(2)}
+    engine = _pipeline(channels, threads=threads, writer=writer)
+    if not focused:
+        engine.FOCALPOINTS_PROTOTYPE = None
+    engine.run()
+    copies = 4 if focused else 2
+    assert sorted(writer["0"]) == [6] * copies + [8] * copies
+    np.testing.assert_array_equal(writer["0"] + 1, writer["1"])

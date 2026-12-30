@@ -28,6 +28,13 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
+def _unfocused_queries(channels, top, frames):
+    for feature in channels:
+        with nvtx_range("query", category="query"):
+            queried = feature.query(top, frames, [0, 0, 0])
+        yield queried
+
+
 def _cache_features(channels, trajectory, tid):
     # A custom cache may edit the topology between channel calls.
     with features.Feature._cache_scope(enabled=features._can_share_topology(channels)):
@@ -1001,19 +1008,14 @@ class Featurizer:
                             task_count += self.FEATURENUMBER
                     else:
                         # No focal points: focal-point-independent features
-                        for fidx in range(self.FEATURENUMBER):
-                            # Explicitly transfer the topology and frames to get the queried coordinates for the featurizer
-                            with nvtx_range("query", category="query"):
-                                queried = self.FEATURESPACE[fidx].query(
-                                    self.top, frames, [0, 0, 0]
-                                )
-                            task = (self.FEATURESPACE[fidx], queried)
+                        row = _unfocused_queries(self.FEATURESPACE, self.top, frames)
+                        for task in plan.tasks(row):
                             buffer.put(
                                 task
                                 if self.writer is None
                                 else ((tid, self.frame_slice.start, -1), task)
                             )
-                            task_count += 1
+                        task_count += self.FEATURENUMBER
 
                 log(
                     f"{self.classname}: Trajectory {tid + 1} yields {task_count} frame-slices (tasks) for the featurization. "
@@ -1110,20 +1112,16 @@ class Featurizer:
                             task_count += self.FEATURENUMBER
                     else:
                         # No focal points: focal-point-independent features
-                        bundle = []
-                        for fidx in range(self.FEATURENUMBER):
-                            # Explicitly transfer the topology and frames to get the queried coordinates for the featurizer
-                            with nvtx_range("query", category="query"):
-                                queried = worker.features[fidx].query(
-                                    worker.traj.top, frames, [0, 0, 0]
-                                )
-                            bundle.append((self.FEATURESPACE[fidx], queried))
+                        row = _unfocused_queries(
+                            worker.features, worker.traj.top, frames
+                        )
+                        bundle = list(plan.tasks(row))
                         buffer.put(
                             bundle
                             if self.writer is None
                             else ((tid, worker.frame_slice.start, -1), bundle)
                         )
-                        task_count += len(bundle)
+                        task_count += self.FEATURENUMBER
 
                 log(
                     f"{self.classname}: Trajectory {tid + 1} yields {task_count} frame-slices (tasks) for the featurization. "
